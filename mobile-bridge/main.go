@@ -1,27 +1,39 @@
-// Command mobile-bridge is a tiny front-of-Mattermost shim that makes the native
-// mobile app perform OIDC login via the mattermost-oidc plugin.
+// Command mobile-bridge is a tiny front-of-Mattermost shim that makes native
+// apps and third-party Mattermost-API clients perform OIDC login via the
+// mattermost-oidc plugin — even where the built-in SSO providers are
+// licence-gated (e.g. Mattermost Team Edition).
 //
-// It intercepts exactly two routes; everything else must be routed straight to
-// Mattermost by your ingress (nginx / Traefik / Caddy). See README.md.
+// It intercepts a small, fixed set of routes; everything else must be routed
+// straight to Mattermost by your ingress (nginx / Traefik / Caddy). See README.md.
 //
 //  1. GET /api/v4/config/client
-//     For requests coming from the native app (User-Agent contains
-//     "Mattermost Mobile/") — and only when the plugin reports OIDC is enabled —
-//     it rewrites the JSON config to advertise the built-in OpenID provider so
-//     the app renders its native "Open ID" login button. All other clients (web,
-//     desktop) get the upstream response untouched, so they keep using the
-//     plugin's own login button.
+//     For requests coming from a matching client (User-Agent contains any
+//     MOBILE_UA_MATCH substring — the native app by default) — and only when
+//     the plugin reports OIDC is enabled — it rewrites the JSON config to
+//     advertise the built-in OpenID provider so the client renders its native
+//     "Open ID" login button. All other clients (web, desktop) get the
+//     upstream response untouched, so they keep using the plugin's own login
+//     button.
 //
-//  2. GET /oauth/openid/mobile_login
-//     The native SSO flow targets this hardcoded core endpoint. The shim
-//     redirects it into the plugin's connect endpoint, carrying the app's
-//     custom-scheme callback (redirect_to) as mobile_redirect. The plugin then
-//     drives the OIDC flow and hands the session token back to the app via the
-//     deep link.
+//  2. GET /oauth/{openid,gitlab}/{login,signup,mobile_login}
+//     Native apps and third-party clients hardcode these legacy core SSO
+//     endpoints, which on a Team Edition server return a permanent 501. A
+//     matching client is redirected into the plugin's connect endpoint,
+//     carrying the app's custom-scheme callback (redirect_to) as
+//     mobile_redirect; the plugin then drives the OIDC flow and hands the
+//     session back to the app via the deep link (or sets a cookie session when
+//     no redirect_to is present — the system-browser desktop flow). Requests
+//     that carry core's own SSO query parameters (desktop_token, login_hint,
+//     t, id — a real "Log in with SSO" button click or an invited signup) are
+//     proxied to Mattermost instead, so they get the server's honest response
+//     rather than a bridge redirect that could hang a desktop app.
+//     Non-matching clients are always proxied through untouched.
 //
 // IMPORTANT: this deliberately spoofs the EnableSignUpWithOpenId flag that the
 // Enterprise license normally gates. That is a licensing decision the operator
-// owns; this tool does not modify Mattermost itself.
+// owns; this tool does not modify Mattermost itself. Do not use this shim in
+// front of a licensed server that already supports native SSO — a matching
+// User-Agent there would break the real flow (see README.md).
 package main
 
 import (
@@ -153,7 +165,7 @@ func matchesMobileUA(ua, match string) bool {
 		return false
 	}
 	// comma-separated substrings: any hit marks a native/mobile client
-	for _, m := range strings.Split(match, ",") {
+	for m := range strings.SplitSeq(match, ",") {
 		if m != "" && strings.Contains(ua, m) {
 			return true
 		}
@@ -200,25 +212,17 @@ func newHandler(cfg config, client *http.Client, cache *buttonCache) http.Handle
 		_, _ = io.WriteString(w, "ok")
 	})
 	mux.Handle("/api/v4/config/client", proxy)
-	mux.HandleFunc("/oauth/openid/mobile_login", func(w http.ResponseWriter, r *http.Request) {
-		handleMobileLogin(cfg, w, r)
-	})
-	// MattCha (and possibly other 3rd-party clients) implement "OAuth 2.0" SSO
-	// through the GitLab provider path instead; on Team Edition that route is
-	// also licence-gated, so divert gitlab login/mobile_login identically.
-	mux.HandleFunc("/oauth/gitlab/mobile_login", func(w http.ResponseWriter, r *http.Request) {
-		handleMobileLogin(cfg, w, r)
-	})
-	mux.HandleFunc("/oauth/gitlab/login", func(w http.ResponseWriter, r *http.Request) {
-		handleMobileLogin(cfg, w, r)
-	})
-	// 3rd-party desktop-class clients post SSO to /oauth/openid/login too; on
-	// Team Edition that core route is licence-gated (permanently 501), so
-	// bridge it identically. redirect_to is optional here: without a scheme
-	// callback the plugin falls back to the normal cookie session.
-	mux.HandleFunc("/oauth/openid/login", func(w http.ResponseWriter, r *http.Request) {
-		handleMobileLogin(cfg, w, r)
-	})
+	// Native apps and third-party clients hardcode the legacy core SSO
+	// endpoints (all licence-gated on Team Edition — permanently 501); divert
+	// matching clients into the plugin's connect endpoint. redirect_to is
+	// optional: without a scheme callback the plugin falls back to the normal
+	// cookie session (covers system-browser desktop flows). See
+	// handleBridgeRoute for the pass-through rules.
+	for _, path := range bridgedRoutes {
+		mux.HandleFunc(path, func(w http.ResponseWriter, r *http.Request) {
+			handleBridgeRoute(cfg, proxy, w, r)
+		})
+	}
 	return mux
 }
 
@@ -315,18 +319,85 @@ func resetBody(resp *http.Response, body []byte) {
 	resp.Header.Del("Content-Encoding")
 }
 
-// handleMobileLogin turns the native app's /oauth/openid/mobile_login request
+// bridgedRoutes are the legacy core SSO endpoints this shim bridges into the
+// plugin. Core registers /oauth/{service}/{login,signup,mobile_login} per
+// provider (login = web/desktop flow, signup = invited signup,
+// mobile_login = the native app's hardcoded flow); all of them are
+// licence-gated on a Team Edition server. The GitLab provider path doubles as
+// the "OAuth 2.0" SSO route for several third-party clients (e.g. MattCha).
+var bridgedRoutes = []string{
+	"/oauth/openid/login",
+	"/oauth/openid/signup",
+	"/oauth/openid/mobile_login",
+	"/oauth/gitlab/login",
+	"/oauth/gitlab/signup",
+	"/oauth/gitlab/mobile_login",
+}
+
+// upstreamSSOParams are query parameters a real core "Log in with SSO" click or
+// an invited signup carries (desktop_token = official desktop app flow,
+// login_hint = pre-filled account, t = signup invite token, id = provider
+// account id). A request with any of them is proxied to Mattermost untouched —
+// even from a matching client — so it receives the server's honest response
+// instead of a bridge redirect that could hang a desktop app forever.
+var upstreamSSOParams = []string{"desktop_token", "login_hint", "t", "id"}
+
+// hasAnyParam reports whether the query carries any of the given parameters
+// with a non-empty value.
+func hasAnyParam(q url.Values, names []string) bool {
+	for _, n := range names {
+		if q.Get(n) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// isAllowedMobileScheme mirrors the plugin's own oauth2.isAllowedMobileScheme:
+// only the native apps' exact callback URLs (optionally with a query appended)
+// can complete a deep-link login.
+func isAllowedMobileScheme(redirect string) bool {
+	for _, s := range []string{"mmauth://callback", "mmauthbeta://callback"} {
+		if redirect == s || strings.HasPrefix(redirect, s+"?") {
+			return true
+		}
+	}
+	return false
+}
+
+// handleBridgeRoute turns a legacy core SSO request from a matching client
 // into a redirect to the plugin connect endpoint, preserving the app's
-// custom-scheme callback as mobile_redirect.
-func handleMobileLogin(cfg config, w http.ResponseWriter, r *http.Request) {
-	redirectTo := r.URL.Query().Get("redirect_to")
-	// without redirect_to the plugin falls back to the normal cookie session
-	loc := cfg.pluginConnectPath
-	if redirectTo != "" {
-		loc += "?mobile_redirect=" + url.QueryEscape(redirectTo)
+// custom-scheme callback as mobile_redirect. Everything else passes through to
+// Mattermost via the given proxy: non-matching clients, and requests carrying
+// core's own SSO parameters (desktop_token & co — a real "Log in with SSO"
+// click must get the server's honest answer, not a bridge redirect that hangs
+// a desktop app at "Redirecting to browser ...").
+func handleBridgeRoute(cfg config, proxy http.Handler, w http.ResponseWriter, r *http.Request) {
+	if matchesMobileUA(r.Header.Get("User-Agent"), cfg.mobileUAMatch) && !hasAnyParam(r.URL.Query(), upstreamSSOParams) {
+		redirectTo := r.URL.Query().Get("redirect_to")
+		if redirectTo != "" && !isAllowedMobileScheme(redirectTo) {
+			// The plugin only accepts the native apps' callback schemes; with a
+			// custom scheme it would silently fall back to a cookie session the
+			// third-party app can never read. Fail honestly instead.
+			if cfg.debug {
+				log.Printf("%s: unsupported callback scheme %q, rejecting", r.URL.Path, redirectTo)
+			}
+			http.Error(w, fmt.Sprintf(
+				"this server's SSO setup supports the native Mattermost app callback schemes (%s) only; your client's callback %q cannot complete login here",
+				strings.Join([]string{"mmauth://callback", "mmauthbeta://callback"}, ", "), redirectTo,
+			), http.StatusBadRequest)
+			return
+		}
+		// without redirect_to the plugin falls back to the normal cookie session
+		loc := cfg.pluginConnectPath
+		if redirectTo != "" {
+			loc += "?mobile_redirect=" + url.QueryEscape(redirectTo)
+		}
+		if cfg.debug {
+			log.Printf("%s: redirect_to=%q -> %s", r.URL.Path, redirectTo, loc)
+		}
+		http.Redirect(w, r, loc, http.StatusFound)
+		return
 	}
-	if cfg.debug {
-		log.Printf("mobile_login redirect_to=%q -> %s", redirectTo, loc)
-	}
-	http.Redirect(w, r, loc, http.StatusFound)
+	proxy.ServeHTTP(w, r)
 }
