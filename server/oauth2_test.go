@@ -582,6 +582,34 @@ func TestNonceMatches(t *testing.T) {
 	}
 }
 
+func TestSafeReturnTo(t *testing.T) {
+	for _, tt := range []struct {
+		name, in, want string
+	}{
+		{"root", "/", "/"},
+		{"path", "/team/town-square", "/team/town-square"},
+		{"path with query", "/team/town-square?x=1", "/team/town-square?x=1"},
+		{"subpath", "/chat/team/town-square", "/chat/team/town-square"},
+		{"empty", "", "/"},
+		{"absolute url", "https://evil.example", "/"},
+		{"protocol relative", "//evil.example", "/"},
+		{"backslash", "/\\evil.example", "/"},
+		{"scheme", "javascript:alert(1)", "/"},
+		{"relative", "team/town-square", "/"},
+		// Stripped by the URL parser, so these would collapse into "//evil.example".
+		{"tab", "/\t/evil.example", "/"},
+		{"line feed", "/\n/evil.example", "/"},
+		{"carriage return", "/\r/evil.example", "/"},
+		{"trailing tab", "/team\t", "/"},
+		{"null byte", "/team\x00", "/"},
+		{"delete", "/team\x7f", "/"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			require.Equal(t, tt.want, safeReturnTo(tt.in))
+		})
+	}
+}
+
 func TestOAuthStatePKCENonceRoundTrip(t *testing.T) {
 	orig := OAuthState{
 		Token:        "tok",
