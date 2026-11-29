@@ -963,10 +963,14 @@ func nonceMatches(expected, got string) bool {
 	return hmac.Equal([]byte(expected), []byte(got))
 }
 
-// safeReturnTo returns path if it is a same-origin relative path, otherwise "/".
-func safeReturnTo(path string) string {
-	if !strings.HasPrefix(path, "/") || strings.HasPrefix(path, "//") || strings.ContainsRune(path, '\\') {
+// safeReturnTo returns returnTo if it is a same-origin relative path, otherwise "/".
+func safeReturnTo(returnTo string) string {
+	if !strings.HasPrefix(returnTo, "/") || strings.HasPrefix(returnTo, "//") || strings.ContainsRune(returnTo, '\\') {
 		return "/"
 	}
-	return path
+	// URL parsers strip tab/CR/LF, so "/<TAB>/evil.example" would resolve as the protocol-relative "//evil.example".
+	if strings.ContainsFunc(returnTo, func(r rune) bool { return r < 0x20 || r == 0x7f }) {
+		return "/"
+	}
+	return returnTo
 }

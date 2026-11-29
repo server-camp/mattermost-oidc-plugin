@@ -2,7 +2,10 @@ const VERIFIER_KEY = 'mattermost_oidc_desktop_verifier';
 
 export const isDesktopApp = (userAgent) => userAgent.includes('Mattermost') && userAgent.includes('Electron');
 
-export const safeReturnTo = (path) => (path.startsWith('/') && !path.startsWith('//') && !path.includes('\\') ? path : '/');
+// URL parsers strip tab/CR/LF, so "/<TAB>/evil.example" would resolve as the protocol-relative "//evil.example".
+const CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
+
+export const safeReturnTo = (path) => (path.startsWith('/') && !path.startsWith('//') && !path.includes('\\') && !CONTROL_CHARS.test(path) ? path : '/');
 
 const base64url = (bytes) => btoa(String.fromCharCode(...new Uint8Array(bytes))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 

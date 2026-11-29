@@ -99,6 +99,20 @@ func TestDesktopLogin(t *testing.T) {
 	}
 }
 
+// The desktop client hands return_to straight to location.assign(), with no SiteURL prefix to contain it.
+func TestDesktopReturnToRejectsControlChars(t *testing.T) {
+	for _, returnTo := range []string{"/\t/evil.example", "/\n/evil.example", "/\r/evil.example"} {
+		t.Run(url.QueryEscape(returnTo), func(t *testing.T) {
+			e := newLoginEnv(t, testSite)
+			_, link := e.desktopLogin(returnTo)
+			rec := e.redeem(codeFromLink(t, link), testVerifier)
+
+			require.Equal(t, http.StatusOK, rec.Code)
+			require.JSONEq(t, `{"return_to":"/"}`, rec.Body.String())
+		})
+	}
+}
+
 func TestDesktopConnectRejects(t *testing.T) {
 	for name, query := range map[string]string{
 		"malformed challenge":  "desktop_challenge=short",

@@ -134,6 +134,12 @@ test('safeReturnTo only allows same-origin paths', () => {
     assert.equal(safeReturnTo('/team/town-square?x=1'), '/team/town-square?x=1');
 });
 
+test('safeReturnTo rejects control characters a URL parser would strip', () => {
+    for (const bad of ['/\t/evil.example', '/\n/evil.example', '/\r/evil.example', '/team\t', '/team\u0000', '/team\u007f']) {
+        assert.equal(safeReturnTo(bad), '/', JSON.stringify(bad));
+    }
+});
+
 test('isDesktopApp matches the Electron app only', () => {
     assert.equal(isDesktopApp('Mozilla/5.0 Mattermost/5.9.0 Chrome/120 Electron/28 Safari/537.36'), true);
     assert.equal(isDesktopApp('Mozilla/5.0 Chrome/120 Safari/537.36'), false);
