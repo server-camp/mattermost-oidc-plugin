@@ -25,6 +25,10 @@ func TestMatchesMobileUA(t *testing.T) {
 		{webUA, "Mattermost Mobile/", false},
 		{mobileUA, "", false}, // empty match never matches
 		{"", "Mattermost Mobile/", false},
+		{"MattCha/1.4 iOS", "Mattermost Mobile/,MattCha", true},
+		{mobileUA, "Mattermost Mobile/,MattCha", true},
+		{webUA, "Mattermost Mobile/,MattCha", false},
+		{"Mozilla/5.0", "MattCha,Mattermost Mobile/", false}, // non-anchored substring must match anywhere in the list
 	}
 	for _, c := range cases {
 		if got := matchesMobileUA(c.ua, c.match); got != c.want {
@@ -33,13 +37,20 @@ func TestMatchesMobileUA(t *testing.T) {
 	}
 }
 
-func TestHandleMobileLogin(t *testing.T) {
-	cfg := config{pluginConnectPath: "/plugins/mattermost-oidc/oauth2/connect"}
+func TestHandleBridgeRoute(t *testing.T) {
+	cfg := config{
+		pluginConnectPath: "/plugins/mattermost-oidc/oauth2/connect",
+		mobileUAMatch:     "Mattermost Mobile/",
+	}
+	proxy := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNotImplemented)
+	})
 
 	t.Run("redirects with mobile_redirect", func(t *testing.T) {
 		req := httptest.NewRequest(http.MethodGet, "/oauth/openid/mobile_login?redirect_to=mmauth%3A%2F%2Fcallback", nil)
+		req.Header.Set("User-Agent", mobileUA)
 		rec := httptest.NewRecorder()
-		handleMobileLogin(cfg, rec, req)
+		handleBridgeRoute(cfg, proxy, rec, req)
 
 		if rec.Code != http.StatusFound {
 			t.Fatalf("status = %d, want %d", rec.Code, http.StatusFound)
@@ -51,12 +62,61 @@ func TestHandleMobileLogin(t *testing.T) {
 		}
 	})
 
-	t.Run("missing redirect_to is 400", func(t *testing.T) {
+	t.Run("missing redirect_to falls back to cookie session", func(t *testing.T) {
 		req := httptest.NewRequest(http.MethodGet, "/oauth/openid/mobile_login", nil)
+		req.Header.Set("User-Agent", mobileUA)
 		rec := httptest.NewRecorder()
-		handleMobileLogin(cfg, rec, req)
+		handleBridgeRoute(cfg, proxy, rec, req)
+		if rec.Code != http.StatusFound {
+			t.Fatalf("status = %d, want %d", rec.Code, http.StatusFound)
+		}
+		if loc := rec.Header().Get("Location"); loc != cfg.pluginConnectPath {
+			t.Errorf("Location = %q, want %q", loc, cfg.pluginConnectPath)
+		}
+	})
+
+	t.Run("non-matching client passes through", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/oauth/openid/login?redirect_to=mmauth%3A%2F%2Fcallback", nil)
+		req.Header.Set("User-Agent", webUA)
+		rec := httptest.NewRecorder()
+		handleBridgeRoute(cfg, proxy, rec, req)
+		if rec.Code != http.StatusNotImplemented {
+			t.Fatalf("status = %d, want %d (upstream passthrough)", rec.Code, http.StatusNotImplemented)
+		}
+	})
+
+	t.Run("core SSO params pass through even for matching clients", func(t *testing.T) {
+		for _, q := range []string{"desktop_token=x", "login_hint=user@example.com", "t=invitetoken", "id=7"} {
+			req := httptest.NewRequest(http.MethodGet, "/oauth/openid/login?"+q, nil)
+			req.Header.Set("User-Agent", mobileUA)
+			rec := httptest.NewRecorder()
+			handleBridgeRoute(cfg, proxy, rec, req)
+			if rec.Code != http.StatusNotImplemented {
+				t.Errorf("%s: status = %d, want %d (upstream passthrough)", q, rec.Code, http.StatusNotImplemented)
+			}
+		}
+	})
+
+	t.Run("unsupported callback scheme fails honestly", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/oauth/openid/mobile_login?redirect_to=myapp%3A%2F%2Fdone", nil)
+		req.Header.Set("User-Agent", mobileUA)
+		rec := httptest.NewRecorder()
+		handleBridgeRoute(cfg, proxy, rec, req)
 		if rec.Code != http.StatusBadRequest {
-			t.Errorf("status = %d, want %d", rec.Code, http.StatusBadRequest)
+			t.Fatalf("status = %d, want %d", rec.Code, http.StatusBadRequest)
+		}
+		if body := rec.Body.String(); !strings.Contains(body, "myapp://done") {
+			t.Errorf("body = %q, want it to name the rejected callback", body)
+		}
+	})
+
+	t.Run("native scheme with query is accepted", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/oauth/openid/mobile_login?redirect_to=mmauth%3A%2F%2Fcallback%3Fextra%3D1", nil)
+		req.Header.Set("User-Agent", mobileUA)
+		rec := httptest.NewRecorder()
+		handleBridgeRoute(cfg, proxy, rec, req)
+		if rec.Code != http.StatusFound {
+			t.Fatalf("status = %d, want %d", rec.Code, http.StatusFound)
 		}
 	})
 }
@@ -161,6 +221,81 @@ func TestRewriteClientConfig(t *testing.T) {
 			t.Errorf("OpenIdButtonColor = %q, want %q", m["OpenIdButtonColor"], "#ABCDEF")
 		}
 	})
+}
+
+func TestBridgedRoutes(t *testing.T) {
+	upstream := newProxyTestUpstream()
+	defer upstream.Close()
+	cfg := baseConfig()
+	cfg.upstream = upstream.URL
+	shim := httptest.NewServer(newHandler(cfg, &http.Client{Timeout: time.Second}, &buttonCache{ttl: time.Minute}))
+	defer shim.Close()
+	noFollow := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}}
+
+	get := func(path, ua string) *http.Response {
+		req, _ := http.NewRequest(http.MethodGet, shim.URL+path, nil)
+		req.Header.Set("User-Agent", ua)
+		resp, err := noFollow.Do(req)
+		if err != nil {
+			t.Fatalf("%s: request failed: %v", path, err)
+		}
+		return resp
+	}
+
+	t.Run("all six routes bridge matching clients", func(t *testing.T) {
+		for _, path := range bridgedRoutes {
+			resp := get(path+"?redirect_to=mmauth%3A%2F%2Fcallback", mobileUA)
+			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusFound {
+				t.Errorf("%s: status = %d, want %d", path, resp.StatusCode, http.StatusFound)
+			}
+			if loc := resp.Header.Get("Location"); !strings.HasPrefix(loc, cfg.pluginConnectPath) {
+				t.Errorf("%s: Location = %q, want prefix %q", path, loc, cfg.pluginConnectPath)
+			}
+		}
+	})
+
+	t.Run("non-matching clients pass through to upstream", func(t *testing.T) {
+		for _, path := range bridgedRoutes {
+			resp := get(path, webUA)
+			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusNotImplemented {
+				t.Errorf("%s: status = %d, want %d (upstream passthrough)", path, resp.StatusCode, http.StatusNotImplemented)
+			}
+		}
+	})
+
+	t.Run("core SSO params pass through even for matching clients", func(t *testing.T) {
+		for _, q := range []string{"desktop_token=x", "login_hint=user@example.com", "t=invitetoken", "id=7"} {
+			resp := get("/oauth/openid/login?"+q, mobileUA)
+			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusNotImplemented {
+				t.Errorf("%s: status = %d, want %d (upstream passthrough)", q, resp.StatusCode, http.StatusNotImplemented)
+			}
+		}
+	})
+
+	t.Run("unsupported callback scheme fails honestly", func(t *testing.T) {
+		resp := get("/oauth/openid/mobile_login?redirect_to=myapp%3A%2F%2Fdone", mobileUA)
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Errorf("status = %d, want %d", resp.StatusCode, http.StatusBadRequest)
+		}
+	})
+}
+
+// newProxyTestUpstream answers the legacy SSO routes with core's Team-Edition
+// 501, so tests can prove pass-through vs. bridging.
+func newProxyTestUpstream() *httptest.Server {
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/oauth/") {
+			http.Error(w, "SSO through OAuth 2.0 not available on this server", http.StatusNotImplemented)
+			return
+		}
+		http.NotFound(w, r)
+	}))
 }
 
 func TestHealthz(t *testing.T) {
