@@ -95,7 +95,7 @@ services:
       DEBUG: "1"
     labels:
       - "traefik.enable=true"
-      - "traefik.http.routers.mmbridge.rule=Path(`/api/v4/config/client`) || Path(`/oauth/openid/mobile_login`)"
+      - "traefik.http.routers.mmbridge.rule=Path(`/api/v4/config/client`) || Path(`/oauth/openid/mobile_login`) || Path(`/oauth/start`) || Path(`/plugins/mattermost-oidc/oauth2/connect`)"
       - "traefik.http.routers.mmbridge.entrypoints=web"
       - "traefik.http.services.mmbridge.loadbalancer.server.port=8066"
 

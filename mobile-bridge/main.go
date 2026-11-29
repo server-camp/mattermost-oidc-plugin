@@ -1,7 +1,8 @@
 // Command mobile-bridge is a tiny front-of-Mattermost shim that makes the native
-// mobile app perform OIDC login via the mattermost-oidc plugin.
+// mobile app — and, optionally, the desktop app with a same-origin IdP — perform
+// OIDC login via the mattermost-oidc plugin.
 //
-// It intercepts exactly two routes; everything else must be routed straight to
+// It intercepts exactly four routes; everything else must be routed straight to
 // Mattermost by your ingress (nginx / Traefik / Caddy). See README.md.
 //
 //  1. GET /api/v4/config/client
@@ -19,6 +20,17 @@
 //     drives the OIDC flow and hands the session token back to the app via the
 //     deep link.
 //
+//  3. GET /plugins/mattermost-oidc/oauth2/connect (desktop_challenge only)
+//
+//  4. GET /oauth/start
+//     Same-origin IdP workaround for the desktop app (#52): an authorize URL
+//     sharing the Mattermost origin would be opened in-app by Electron, not in
+//     the system browser. The shim rewrites the desktop connect response to a
+//     relative /oauth/start?token=… URL (an Electron-external path) bound in
+//     memory to the original URL, and 302s the browser to the real authorize
+//     URL on the next hop. Both routes only see traffic if the operator routes
+//     them to the shim.
+//
 // IMPORTANT: this deliberately spoofs the EnableSignUpWithOpenId flag that the
 // Enterprise license normally gates. That is a licensing decision the operator
 // owns; this tool does not modify Mattermost itself.
@@ -27,6 +39,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -52,6 +66,47 @@ type config struct {
 	debug             bool
 }
 
+// clientConfigPath is the Mattermost client-config route this shim proxies.
+const clientConfigPath = "/api/v4/config/client"
+
+const (
+	// Must stay under Electron's nonTeamUrlPaths allowlist ("oauth", …), since that is what makes the desktop app open the URL in the system browser (see issue #52).
+	desktopStartPath   = "/oauth/start"
+	desktopRedirectTTL = 10 * time.Minute // mirrors the plugin's state expiry
+	desktopRedirectMax = 4096
+)
+
+// pluginPublicConfig mirrors the plugin's GET /api/v1/config response.
+type pluginPublicConfig struct {
+	Enable      bool   `json:"enable"`
+	ButtonText  string `json:"button_text"`
+	ButtonColor string `json:"button_color"`
+}
+
+// buttonCache caches the plugin's public config (enable flag + button text/color) so it is not refetched on every config request.
+type buttonCache struct {
+	mu        sync.Mutex
+	ttl       time.Duration
+	fetchedAt time.Time
+	val       pluginPublicConfig
+	ok        bool
+}
+
+// desktopRedirect binds an opaque one-hop token to the authorize URL the plugin minted for a desktop login moments earlier.
+type desktopRedirect struct {
+	target    string
+	expiresAt time.Time
+}
+
+// desktopRedirectsStore is an in-memory, TTL-bounded, size-capped registry of desktop-start tokens.
+type desktopRedirectsStore struct {
+	mu      sync.Mutex
+	entries map[string]desktopRedirect
+}
+
+// desktopRedirects is the process-wide token registry mapping "start" token for desktop app logins back to the actual connect URLs.
+var desktopRedirects = newDesktopRedirects()
+
 func envOr(key, def string) string {
 	if v := os.Getenv(key); v != "" {
 		return v
@@ -74,22 +129,8 @@ func loadConfig() config {
 	}
 }
 
-// pluginPublicConfig mirrors the plugin's GET /api/v1/config response.
-type pluginPublicConfig struct {
-	Enable      bool   `json:"enable"`
-	ButtonText  string `json:"button_text"`
-	ButtonColor string `json:"button_color"`
-}
-
-// buttonCache caches the plugin's public config (enable flag + button text/color)
-// so it is not refetched on every config request. Concurrency-safe; refreshes
-// after ttl, and keeps the last good value if a refresh fails.
-type buttonCache struct {
-	mu        sync.Mutex
-	ttl       time.Duration
-	fetchedAt time.Time
-	val       pluginPublicConfig
-	ok        bool
+func newDesktopRedirects() *desktopRedirectsStore {
+	return &desktopRedirectsStore{entries: make(map[string]desktopRedirect)}
 }
 
 func (c *buttonCache) get(cfg config, client *http.Client) (pluginPublicConfig, bool) {
@@ -152,31 +193,75 @@ func matchesMobileUA(ua, match string) bool {
 	return match != "" && strings.Contains(ua, match)
 }
 
+// add stores target and returns its token ("" for a non-http(s) target).
+func (r *desktopRedirectsStore) add(target string) string {
+	u, err := url.Parse(target)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return ""
+	}
+	raw := make([]byte, 16)
+	if _, err := rand.Read(raw); err != nil {
+		log.Printf("desktop token generation failed: %v", err)
+		return ""
+	}
+	token := hex.EncodeToString(raw)
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	now := time.Now()
+	for t, e := range r.entries {
+		if now.After(e.expiresAt) {
+			delete(r.entries, t)
+		}
+	}
+	if len(r.entries) >= desktopRedirectMax {
+		return "" // fail
+	}
+	r.entries[token] = desktopRedirect{target: target, expiresAt: now.Add(desktopRedirectTTL)}
+	return token
+}
+
+// get resolves a token to its target, strictly single-use: token is consumed on every lookup, so a miss, a repeat, or an expired token all fail.
+func (r *desktopRedirectsStore) get(token string) (string, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	e, ok := r.entries[token]
+	if !ok {
+		return "", false
+	}
+	delete(r.entries, token)
+	if time.Now().After(e.expiresAt) {
+		return "", false
+	}
+	return e.target, true
+}
+
 // newHandler builds the shim's HTTP handler: a reverse proxy for the client-config
-// route (rewriting the body for mobile via ModifyResponse), the mobile_login
-// redirect, and a health check. Only these routes should reach the shim; the
-// ingress sends everything else straight to Mattermost.
+// and plugin-connect routes (rewriting selected responses via ModifyResponse),
+// the mobile_login redirect, and the desktop /oauth/start shunt. Only these
+// routes should reach the shim; the ingress sends everything else straight to
+// Mattermost.
 func newHandler(cfg config, client *http.Client, cache *buttonCache) http.Handler {
 	target, err := url.Parse(cfg.upstream)
 	if err != nil {
 		log.Fatalf("invalid UPSTREAM %q: %v", cfg.upstream, err)
 	}
 
-	// Reverse proxy for /api/v4/config/client. Using httputil.ReverseProxy gives us
-	// correct hop-by-hop header handling and streaming for free; we only intervene
-	// in Rewrite (routing + forwarding headers) and ModifyResponse (native app).
+	// Reverse proxy for /api/v4/config/client and the plugin connect endpoint.
+	// Using httputil.ReverseProxy gives us correct hop-by-hop header handling
+	// and streaming for free; we only intervene in Rewrite (routing + forwarding headers) and ModifyResponse (native app, desktop connect).
 	proxy := &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.SetURL(target)  // route to upstream (also sets the Host header)
 			pr.SetXForwarded() // add X-Forwarded-For/-Host/-Proto (Rewrite omits these)
-			// Only the mobile response is buffered and rewritten, so force an
-			// uncompressed body for it. Web/desktop stream through with whatever
-			// encoding upstream negotiated.
-			if matchesMobileUA(pr.Out.Header.Get("User-Agent"), cfg.mobileUAMatch) {
+			if matchesMobileUA(pr.Out.Header.Get("User-Agent"), cfg.mobileUAMatch) || isDesktopConnect(pr.In.URL, cfg) {
 				pr.Out.Header.Set("Accept-Encoding", "identity")
 			}
 		},
 		ModifyResponse: func(resp *http.Response) error {
+			if err := rewriteDesktopConnect(cfg, resp); err != nil {
+				return err
+			}
 			return rewriteClientConfig(cfg, client, cache, resp)
 		},
 		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, err error) {
@@ -190,9 +275,13 @@ func newHandler(cfg config, client *http.Client, cache *buttonCache) http.Handle
 		w.WriteHeader(http.StatusOK)
 		_, _ = io.WriteString(w, "ok")
 	})
-	mux.Handle("/api/v4/config/client", proxy)
+	mux.Handle(clientConfigPath, proxy)
+	mux.Handle(cfg.pluginConnectPath, proxy)
 	mux.HandleFunc("/oauth/openid/mobile_login", func(w http.ResponseWriter, r *http.Request) {
 		handleMobileLogin(cfg, w, r)
+	})
+	mux.HandleFunc(desktopStartPath, func(w http.ResponseWriter, r *http.Request) {
+		handleDesktopStart(cfg, w, r)
 	})
 	return mux
 }
@@ -213,6 +302,10 @@ func main() {
 // config reports OIDC is enabled, so the app never shows a button that dead-ends
 // at "OIDC authentication is not enabled".
 func rewriteClientConfig(cfg config, client *http.Client, cache *buttonCache, resp *http.Response) error {
+	// The proxy also serves the connect route; don't touch its responses here.
+	if resp.Request.URL.Path != clientConfigPath {
+		return nil
+	}
 	ua := resp.Request.Header.Get("User-Agent")
 	isMobile := matchesMobileUA(ua, cfg.mobileUAMatch)
 	if cfg.debug {
@@ -290,9 +383,82 @@ func resetBody(resp *http.Response, body []byte) {
 	resp.Header.Del("Content-Encoding")
 }
 
-// handleMobileLogin turns the native app's /oauth/openid/mobile_login request
-// into a redirect to the plugin connect endpoint, preserving the app's
-// custom-scheme callback as mobile_redirect.
+// isDesktopConnect reports whether the URL belongs to the plugin connect call made by the webapp's desktop flow (identified by its desktop_challenge parameter).
+func isDesktopConnect(u *url.URL, cfg config) bool {
+	return u != nil && cfg.pluginConnectPath != "" && u.Path == cfg.pluginConnectPath && u.Query().Get("desktop_challenge") != ""
+}
+
+// rewriteDesktopConnect implements the shunt for the desktop connect response:
+// when the plugin's JSON carries an absolute http(s) authorize_url, register it under a fresh token
+// and hand back the relative /oauth/start URL plus an authorize_url_external flag
+// (the webapp's contract field for "this same-origin URL is a system-browser hop, not the broken in-app case").
+// Every other response — non-200, non-JSON, missing/relative authorize_url, or a request without desktop_challenge — passes through untouched.
+func rewriteDesktopConnect(cfg config, resp *http.Response) error {
+	if !isDesktopConnect(resp.Request.URL, cfg) || resp.StatusCode != http.StatusOK {
+		return nil
+	}
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return err
+	}
+	_ = resp.Body.Close()
+
+	var m map[string]any
+	if err := json.Unmarshal(body, &m); err != nil {
+		if cfg.debug {
+			log.Printf("desktop connect: body was not a JSON object, passing through")
+		}
+		resetBody(resp, body)
+		return nil
+	}
+
+	authorizeURL, _ := m["authorize_url"].(string)
+	token := desktopRedirects.add(authorizeURL) // "" unless absolute http(s)
+	if token == "" {
+		if cfg.debug {
+			log.Printf("desktop connect: authorize_url rejected (invalid or registry full), passing through")
+		}
+		resetBody(resp, body)
+		return nil
+	}
+	if cfg.debug {
+		log.Printf("desktop connect: authorize_url shunted to %s?token=…", desktopStartPath)
+	}
+
+	m["authorize_url"] = desktopStartPath + "?token=" + token
+	m["authorize_url_external"] = true
+
+	nb, err := json.Marshal(m)
+	if err != nil {
+		resetBody(resp, body)
+		return nil
+	}
+	resetBody(resp, nb)
+	return nil
+}
+
+// handleDesktopStart unrolls /oauth/start?token=… back to the real authorize URL.
+func handleDesktopStart(cfg config, w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", http.MethodGet)
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	target, ok := desktopRedirects.get(r.URL.Query().Get("token"))
+	if !ok {
+		if cfg.debug {
+			log.Printf("desktop start: unknown or expired token")
+		}
+		http.Error(w, "unknown or expired desktop login", http.StatusGone)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	http.Redirect(w, r, target, http.StatusFound)
+}
+
+// handleMobileLogin turns the native app's /oauth/openid/mobile_login request into a redirect to the plugin connect endpoint,
+// preserving the app's custom-scheme callback as mobile_redirect.
 func handleMobileLogin(cfg config, w http.ResponseWriter, r *http.Request) {
 	redirectTo := r.URL.Query().Get("redirect_to")
 	if redirectTo == "" {

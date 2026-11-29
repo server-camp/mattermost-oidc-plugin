@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -79,6 +80,22 @@ func newTestUpstream(enable bool) *httptest.Server {
 			http.NotFound(w, r)
 		}
 	}))
+}
+
+// noRedirectClient returns a client that surfaces desktopRedirects (302/410/405) as
+// responses instead of following them.
+func noRedirectClient() *http.Client {
+	return &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}}
+}
+
+// freshRedirects swaps in an empty token registry for the test's duration.
+func freshRedirects(t *testing.T) {
+	t.Helper()
+	old := desktopRedirects
+	desktopRedirects = newDesktopRedirects()
+	t.Cleanup(func() { desktopRedirects = old })
 }
 
 // getClientConfig runs a request through the shim (with a plugin reporting the
@@ -181,4 +198,255 @@ func TestHealthz(t *testing.T) {
 	if strings.TrimSpace(string(body)) != "ok" {
 		t.Errorf("healthz body = %q, want ok", body)
 	}
+}
+
+// connectThroughShim runs a GET against the shim's connect route and returns
+// the response status and its decoded JSON object (nil if the body is not JSON).
+func connectThroughShim(t *testing.T, cfg config, upstreamBody string, upstreamStatus int, query string) (int, map[string]any) {
+	t.Helper()
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != cfg.pluginConnectPath {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(upstreamStatus)
+		_, _ = io.WriteString(w, upstreamBody)
+	}))
+	defer upstream.Close()
+	cfg.upstream = upstream.URL
+
+	shim := httptest.NewServer(newHandler(cfg, &http.Client{Timeout: 5 * time.Second}, &buttonCache{ttl: time.Minute}))
+	defer shim.Close()
+
+	resp, err := noRedirectClient().Get(shim.URL + cfg.pluginConnectPath + query)
+	if err != nil {
+		t.Fatalf("connect request failed: %v", err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read connect response: %v", err)
+	}
+	var m map[string]any
+	_ = json.Unmarshal(body, &m) // non-JSON bodies surface as a nil map
+	return resp.StatusCode, m
+}
+
+func TestDesktopConnectRewrite(t *testing.T) {
+	idp := "https://idp.example/authorize?client_id=x&state=s"
+
+	t.Run("desktop connect → authorize_url shunted through /oauth/start", func(t *testing.T) {
+		freshRedirects(t)
+		cfg := baseConfig()
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"authorize_url":"`+idp+`"}`)
+		}))
+		defer upstream.Close()
+		cfg.upstream = upstream.URL
+
+		shim := httptest.NewServer(newHandler(cfg, &http.Client{Timeout: 5 * time.Second}, &buttonCache{ttl: time.Minute}))
+		defer shim.Close()
+
+		resp, err := noRedirectClient().Get(shim.URL + cfg.pluginConnectPath + "?desktop_challenge=abc")
+		if err != nil {
+			t.Fatalf("connect request failed: %v", err)
+		}
+		defer resp.Body.Close()
+		var m map[string]any
+		if err := json.NewDecoder(resp.Body).Decode(&m); err != nil {
+			t.Fatalf("decode connect response: %v", err)
+		}
+		startURL, _ := m["authorize_url"].(string)
+		if !strings.HasPrefix(startURL, desktopStartPath+"?token=") {
+			t.Fatalf("authorize_url = %q, want %s?token=…", startURL, desktopStartPath)
+		}
+		if m["authorize_url_external"] != true {
+			t.Errorf("authorize_url_external = %v, want true", m["authorize_url_external"])
+		}
+
+		// The next hop unrolls the token back to the original authorize URL.
+		start, err := noRedirectClient().Get(shim.URL + startURL)
+		if err != nil {
+			t.Fatalf("start request failed: %v", err)
+		}
+		defer start.Body.Close()
+		if start.StatusCode != http.StatusFound {
+			t.Errorf("start status = %d, want %d", start.StatusCode, http.StatusFound)
+		}
+		if loc := start.Header.Get("Location"); loc != idp {
+			t.Errorf("start Location = %q, want %q", loc, idp)
+		}
+		if start.Header.Get("Cache-Control") != "no-store" {
+			t.Errorf("start Cache-Control = %q, want no-store", start.Header.Get("Cache-Control"))
+		}
+
+		// Strict single-use: replaying the same shunt URL is a 410.
+		replay, err := noRedirectClient().Get(shim.URL + startURL)
+		if err != nil {
+			t.Fatalf("replay request failed: %v", err)
+		}
+		defer replay.Body.Close()
+		if replay.StatusCode != http.StatusGone {
+			t.Errorf("replay status = %d, want %d", replay.StatusCode, http.StatusGone)
+		}
+	})
+
+	t.Run("connect without desktop_challenge streams through (web/mobile)", func(t *testing.T) {
+		cfg := baseConfig()
+		_, m := connectThroughShim(t, cfg, `{"authorize_url":"`+idp+`"}`, http.StatusOK, "")
+		if m["authorize_url"] != idp {
+			t.Errorf("authorize_url = %v, want untouched %q", m["authorize_url"], idp)
+		}
+		if _, ok := m["authorize_url_external"]; ok {
+			t.Errorf("authorize_url_external should not be set without desktop_challenge")
+		}
+	})
+
+	t.Run("non-200 connect response untouched", func(t *testing.T) {
+		cfg := baseConfig()
+		_, m := connectThroughShim(t, cfg, `{"authorize_url":"`+idp+`"}`, http.StatusBadGateway, "?desktop_challenge=abc")
+		if m["authorize_url"] != idp {
+			t.Errorf("authorize_url = %v, want untouched %q", m["authorize_url"], idp)
+		}
+	})
+
+	t.Run("non-JSON connect body untouched", func(t *testing.T) {
+		cfg := baseConfig()
+		status, m := connectThroughShim(t, cfg, "not json", http.StatusOK, "?desktop_challenge=abc")
+		if status != http.StatusOK {
+			t.Errorf("status = %d, want 200 (passthrough)", status)
+		}
+		if m != nil {
+			t.Errorf("unexpected JSON %v, want nil (passthrough)", m)
+		}
+	})
+
+	t.Run("connect body without authorize_url untouched", func(t *testing.T) {
+		cfg := baseConfig()
+		_, m := connectThroughShim(t, cfg, `{"other":1}`, http.StatusOK, "?desktop_challenge=abc")
+		if m["other"] != float64(1) {
+			t.Errorf("other = %v, want 1 (passthrough)", m["other"])
+		}
+		if _, ok := m["authorize_url_external"]; ok {
+			t.Errorf("authorize_url_external should not be set without authorize_url")
+		}
+	})
+
+	t.Run("relative authorize_url untouched", func(t *testing.T) {
+		cfg := baseConfig()
+		_, m := connectThroughShim(t, cfg, `{"authorize_url":"/oauth/start?x=1"}`, http.StatusOK, "?desktop_challenge=abc")
+		if m["authorize_url"] != "/oauth/start?x=1" {
+			t.Errorf("authorize_url = %v, want untouched", m["authorize_url"])
+		}
+	})
+}
+
+func TestHandleDesktopStart(t *testing.T) {
+	target := "https://idp.example/authorize?client_id=x"
+
+	t.Run("known token → 302 to target", func(t *testing.T) {
+		freshRedirects(t)
+		token := desktopRedirects.add(target)
+
+		req := httptest.NewRequest(http.MethodGet, desktopStartPath+"?token="+token, nil)
+		rec := httptest.NewRecorder()
+		handleDesktopStart(config{}, rec, req)
+
+		if rec.Code != http.StatusFound {
+			t.Fatalf("status = %d, want %d", rec.Code, http.StatusFound)
+		}
+		if loc := rec.Header().Get("Location"); loc != target {
+			t.Errorf("Location = %q, want %q", loc, target)
+		}
+
+		// Strict single-use: the same token does not resolve twice.
+		rec2 := httptest.NewRecorder()
+		req2 := httptest.NewRequest(http.MethodGet, desktopStartPath+"?token="+token, nil)
+		handleDesktopStart(config{}, rec2, req2)
+		if rec2.Code != http.StatusGone {
+			t.Errorf("replayed token status = %d, want %d", rec2.Code, http.StatusGone)
+		}
+	})
+
+	t.Run("unknown token → 410", func(t *testing.T) {
+		freshRedirects(t)
+		req := httptest.NewRequest(http.MethodGet, desktopStartPath+"?token=deadbeef", nil)
+		rec := httptest.NewRecorder()
+		handleDesktopStart(config{}, rec, req)
+		if rec.Code != http.StatusGone {
+			t.Errorf("status = %d, want %d", rec.Code, http.StatusGone)
+		}
+	})
+
+	t.Run("expired token → 410", func(t *testing.T) {
+		freshRedirects(t)
+		desktopRedirects.entries["stale"] = desktopRedirect{target: target, expiresAt: time.Now().Add(-time.Second)}
+
+		req := httptest.NewRequest(http.MethodGet, desktopStartPath+"?token=stale", nil)
+		rec := httptest.NewRecorder()
+		handleDesktopStart(config{}, rec, req)
+		if rec.Code != http.StatusGone {
+			t.Errorf("status = %d, want %d", rec.Code, http.StatusGone)
+		}
+		desktopRedirects.mu.Lock()
+		_, stillThere := desktopRedirects.entries["stale"]
+		desktopRedirects.mu.Unlock()
+		if stillThere {
+			t.Errorf("expired token was not consumed")
+		}
+	})
+
+	t.Run("non-GET → 405", func(t *testing.T) {
+		freshRedirects(t)
+		token := desktopRedirects.add(target)
+
+		req := httptest.NewRequest(http.MethodPost, desktopStartPath+"?token="+token, nil)
+		rec := httptest.NewRecorder()
+		handleDesktopStart(config{}, rec, req)
+		if rec.Code != http.StatusMethodNotAllowed {
+			t.Errorf("status = %d, want %d", rec.Code, http.StatusMethodNotAllowed)
+		}
+	})
+
+	t.Run("add rejects non-http(s) targets", func(t *testing.T) {
+		freshRedirects(t)
+		for _, bad := range []string{"javascript:alert(1)", "/oauth/start?x=1", "://missing", ""} {
+			if tok := desktopRedirects.add(bad); tok != "" {
+				t.Errorf("add(%q) = token, want rejected", bad)
+			}
+		}
+	})
+
+	t.Run("full registry rejects new tokens instead of evicting", func(t *testing.T) {
+		freshRedirects(t)
+		for i := 0; i < desktopRedirectMax; i++ {
+			if tok := desktopRedirects.add(fmt.Sprintf("https://idp.example/authorize?slot=%d", i)); tok == "" {
+				t.Fatalf("add failed at slot %d, want success up to the cap", i)
+			}
+		}
+		if tok := desktopRedirects.add(target); tok != "" {
+			t.Errorf("add on a full registry returned a token, want rejected")
+		}
+	})
+
+	t.Run("expired entries free slots again", func(t *testing.T) {
+		freshRedirects(t)
+		for i := 0; i < desktopRedirectMax; i++ {
+			desktopRedirects.add(fmt.Sprintf("https://idp.example/authorize?slot=%d", i))
+		}
+
+		// Force-expire every entry, then make room through the insert-time purge.
+		desktopRedirects.mu.Lock()
+		for tok, e := range desktopRedirects.entries {
+			e.expiresAt = time.Now().Add(-time.Second)
+			desktopRedirects.entries[tok] = e
+		}
+		desktopRedirects.mu.Unlock()
+
+		if tok := desktopRedirects.add(target); tok == "" {
+			t.Errorf("add after expiry failed, want success")
+		}
+	})
 }

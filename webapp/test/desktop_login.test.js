@@ -66,6 +66,21 @@ test('start clears the verifier when the identity provider shares the server ori
     assert.equal(hasPendingDesktopLogin(env), false);
 });
 
+test('start opens a same-origin URL the bridge vouches for as external', async () => {
+    const url = 'https://mm.example/oauth/start?token=x';
+    const env = makeEnv({fetchResult: {ok: true, body: {authorize_url: url, authorize_url_external: true}}});
+    await startDesktopLogin({base: BASE, returnTo: '/', env});
+    assert.deepEqual(env.calls.open, [url]);
+    assert.equal(hasPendingDesktopLogin(env), true);
+});
+
+test('start opens a relative bridge shunt URL resolved against the server origin', async () => {
+    const env = makeEnv({fetchResult: {ok: true, body: {authorize_url: '/oauth/start?token=x', authorize_url_external: true}}});
+    await startDesktopLogin({base: BASE, returnTo: '/', env});
+    assert.deepEqual(env.calls.open, ['/oauth/start?token=x']);
+    assert.equal(new URL(env.calls.open[0], env.location.origin).origin, env.location.origin);
+});
+
 test('start clears the verifier when the request fails', async () => {
     const env = makeEnv();
     env.fetch = async () => {
