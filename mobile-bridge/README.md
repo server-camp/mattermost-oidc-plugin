@@ -108,18 +108,26 @@ location ~ /api/v[0-9]+/(users/)?websocket$ {
 ### Traefik (docker labels)
 
 ```yaml
-labels:
-  - traefik.enable=true
-  # specific routes → shim (higher priority than the catch-all)
-  - traefik.http.routers.mm-bridge.rule=Host(`chat.example.com`) && (Path(`/api/v4/config/client`) || Path(`/oauth/openid/mobile_login`))
-  - traefik.http.routers.mm-bridge.priority=100
-  - traefik.http.routers.mm-bridge.service=mm-bridge
-  - traefik.http.services.mm-bridge.loadbalancer.server.port=8066
-  # catch-all → Mattermost
-  - traefik.http.routers.mm.rule=Host(`chat.example.com`)
-  - traefik.http.routers.mm.priority=1
-  - traefik.http.routers.mm.service=mm
-  - traefik.http.services.mm.loadbalancer.server.port=8065
+services:
+  mobile-bridge:
+    # ... existing service definition ...
+    labels:
+      - traefik.enable=true
+      # specific routes → shim (higher priority than the catch-all)
+      - traefik.http.routers.mm-bridge.rule=Host(`chat.example.com`) && (Path(`/api/v4/config/client`) || Path(`/oauth/openid/mobile_login`))
+      - traefik.http.routers.mm-bridge.priority=100
+      - traefik.http.routers.mm-bridge.service=mm-bridge
+      - traefik.http.services.mm-bridge.loadbalancer.server.port=8066
+
+  mattermost:
+    # ... existing service definition ...
+    labels:
+      - traefik.enable=true
+      # catch-all → Mattermost
+      - traefik.http.routers.mm.rule=Host(`chat.example.com`)
+      - traefik.http.routers.mm.priority=1
+      - traefik.http.routers.mm.service=mm
+      - traefik.http.services.mm.loadbalancer.server.port=8065
 ```
 
 ### Caddy
