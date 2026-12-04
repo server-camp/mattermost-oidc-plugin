@@ -31,7 +31,7 @@ flow (all inside the app's in-app browser / ASWebAuthenticationSession):
       → 302 /plugins/mattermost-oidc/oauth2/connect?mobile_redirect=mmauth://callback
       → 302 IdP authorize  → user authenticates
       → IdP → /plugins/mattermost-oidc/oauth2/callback?code&state   (plugin)
-      → HTML meta-refresh → mmauth://callback?MMAUTHTOKEN=…&MMCSRF=…
+      → HTML meta-refresh → mmauth://callback?MMAUTHTOKEN=…&MMCSRF=…&srv=…
       → app intercepts the scheme → logged in
 ```
 
