@@ -442,10 +442,11 @@ func (p *Plugin) createLoginSession(r *http.Request, mmUser *model.User, isMobil
 }
 
 // renderMobileAuthComplete renders an HTML page that redirects the in-app browser to the
-// native app's custom URL scheme with the session token (MMAUTHTOKEN) and CSRF token
-// (MMCSRF) attached. This mirrors Mattermost core's utils.RenderMobileAuthComplete:
-// a custom-scheme navigation has to come from within the page (meta refresh / link),
-// not an HTTP 302, for the app's ASWebAuthenticationSession to intercept it.
+// native app's custom URL scheme with the session token (MMAUTHTOKEN), CSRF token
+// (MMCSRF) and SiteURL (srv) attached. This mirrors Mattermost core's
+// utils.RenderMobileAuthComplete: a custom-scheme navigation has to come from within the
+// page (meta refresh / link), not an HTTP 302, for the app's ASWebAuthenticationSession
+// to intercept it.
 func (p *Plugin) renderMobileAuthComplete(w http.ResponseWriter, redirectTo, token, csrf string) {
 	u, err := url.Parse(redirectTo)
 	if err != nil {
@@ -457,6 +458,7 @@ func (p *Plugin) renderMobileAuthComplete(w http.ResponseWriter, redirectTo, tok
 	q := u.Query()
 	q.Set(model.SessionCookieToken, token) // MMAUTHTOKEN
 	q.Set(model.SessionCookieCsrf, csrf)   // MMCSRF
+	q.Set("srv", p.getSiteURL())           // lets the app verify which server issued the token
 	u.RawQuery = q.Encode()
 	p.renderAppRedirect(w, u.String())
 }

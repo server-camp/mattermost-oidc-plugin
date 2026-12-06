@@ -228,7 +228,7 @@ mobile app ──▶ ingress ──▶ /api/v4/config/client      → bridge (in
                            everything else            → Mattermost
 ```
 
-The plugin side handles the mobile callback by handing the session token back to the app via its custom URL scheme (`mmauth://callback?MMAUTHTOKEN=…&MMCSRF=…`), mirroring Mattermost core's `mobile_login` flow. Web and desktop clients are completely unaffected.
+The plugin side handles the mobile callback by handing the session token back to the app via its custom URL scheme (`mmauth://callback?MMAUTHTOKEN=…&MMCSRF=…&srv=…`), mirroring Mattermost core's `mobile_login` flow. Web and desktop clients are completely unaffected.
 
 
 ## Troubleshooting
