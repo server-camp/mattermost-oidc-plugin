@@ -1151,6 +1151,7 @@ func TestOnActivateAndConfigChangeDoNotRedundantlyInitProvider(t *testing.T) {
 
 	rawAPI := p.API.(quietAPI).API
 	rawAPI.On("KVGet", kvEncryptionKey).Return([]byte("test-key"), nil)
+	rawAPI.On("GetPluginConfig").Return(map[string]any{"autolinkmode": AutoLinkModeOff})
 	rawAPI.On("LoadPluginConfiguration", mock.Anything).Run(func(args mock.Arguments) {
 		dest := args.Get(0).(*Configuration)
 		*dest = validCfg
@@ -1200,6 +1201,7 @@ func TestClientSecretEnvironmentLifecycle(t *testing.T) {
 	cfg := Configuration{Enable: true, IssuerURL: issuer, ClientID: "mattermost"}
 	api := p.API.(quietAPI).API
 	api.On("KVGet", kvEncryptionKey).Return([]byte("test-key"), nil)
+	api.On("GetPluginConfig").Return(map[string]any{"autolinkmode": AutoLinkModeOff})
 	api.On("LoadPluginConfiguration", mock.Anything).Run(func(args mock.Arguments) {
 		*args.Get(0).(*Configuration) = cfg
 	}).Return(nil)
@@ -1264,7 +1266,7 @@ func TestGetOrCreateUserAutoLink(t *testing.T) {
 		api := &plugintest.API{}
 		p := &Plugin{}
 		p.SetAPI(quietAPI{api})
-		p.setConfiguration(&Configuration{Enable: true, AutoLinkByEmail: true})
+		p.setConfiguration(&Configuration{Enable: true, AutoLinkMode: AutoLinkModeLocal})
 		api.On("KVGet", kvKey).Return(nil, nil)
 		api.On("GetUserByEmail", email).Return(func(string) *model.User {
 			u := *stored

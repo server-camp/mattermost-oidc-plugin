@@ -564,10 +564,15 @@ func (p *Plugin) getOrCreateUser(userInfo *OIDCUserInfo, config *Configuration) 
 	if userIDBytes, appErr := p.API.KVGet(kvKey); appErr == nil && userIDBytes != nil {
 		userID := string(userIDBytes)
 		user, getErr := p.API.GetUser(userID)
-		if getErr == nil && user != nil {
+		if getErr == nil && user != nil && user.AuthService == AuthService && user.GetAuthData() == userInfo.Subject {
 			return p.updateUserIfChanged(user, userInfo)
 		}
-		// User was deleted — clean up stale mapping
+		if getErr == nil && user != nil {
+			// The account was moved to another subject (identity provider switch) or another login method since:
+			// the mapping no longer grants access, the email lookup below decides as for an unknown subject.
+			p.API.LogWarn("Ignoring stale OIDC user mapping", "user_id", user.Id, "subject", userInfo.Subject, "auth_service", user.AuthService)
+		}
+		// User was deleted or moved — clean up stale mapping
 		if delErr := p.API.KVDelete(kvKey); delErr != nil {
 			p.API.LogWarn("Failed to delete stale OIDC user mapping", "key", kvKey, "error", delErr.Error())
 		}
@@ -577,25 +582,30 @@ func (p *Plugin) getOrCreateUser(userInfo *OIDCUserInfo, config *Configuration) 
 	// After initial login, email is not the "authoritative" claim anymore, but subject is instead
 	user, appErr := p.API.GetUserByEmail(userInfo.Email)
 	if appErr == nil && user != nil {
-		if !config.AutoLinkByEmail {
-			return nil, fmt.Errorf("user with email %s exists but auto-linking is disabled", userInfo.Email)
-		}
 		if user.AuthService == AuthService && user.GetAuthData() == userInfo.Subject {
-			// account already linked to this very subject, only the KV mapping is missing (e.g. its write failed when the account was first linked)
+			// account already linked to this very subject, only the KV mapping is missing (e.g. its write failed when the account was first linked).
+			// The subject is authoritative here, so this works regardless of the auto-link mode.
 			p.API.LogInfo("Repairing OIDC user mapping", "user_id", user.Id, "subject", userInfo.Subject)
 			if setErr := p.API.KVSet(kvKey, []byte(user.Id)); setErr != nil {
 				p.API.LogWarn("Failed to store OIDC user mapping", "key", kvKey, "error", setErr.Error())
 			}
 			return p.updateUserIfChanged(user, userInfo)
 		}
-		if user.IsSSOUser() {
-			// See https://github.com/server-camp/mattermost-oidc-plugin/issues/48
-			// The account already linked to some auth service (LDAP, SAML, another OAuth provider, or a different OIDC subject)
-			// -> don't re-link, because this would hand the account to whoever controls the email at the IdP which isn't necessarily the same user (we don't treat email as an authoritative field).
-			p.API.LogWarn("Refusing to auto-link: account is already linked to another login", "user_id", user.Id, "auth_service", user.AuthService)
+		mode := config.GetAutoLinkMode()
+		if mode == AutoLinkModeOff {
+			return nil, fmt.Errorf("user with email %s exists but auto-linking is disabled", userInfo.Email)
+		}
+		if !config.canAutoLink(user) {
+			// See https://github.com/server-camp/mattermost-oidc-plugin/issues/48 and #51
+			// The account already logs in through another method (LDAP, SAML, another OAuth provider, or a different OIDC subject) or is a bot/remote account.
+			// Re-linking hands the account to whoever controls the email at the IdP, which isn't necessarily the same user (email is not an
+			// authoritative claim), so it's only done for login methods an administrator selected for a migration.
+			p.API.LogWarn("Refusing to auto-link: account is already linked to another login",
+				"user_id", user.Id, "auth_service", user.AuthService, "auto_link_mode", mode)
 			return nil, fmt.Errorf("user with email %s is already linked to another login, refusing to re-link", userInfo.Email)
 		}
-		p.API.LogInfo("Linking existing user to OIDC", "user_id", user.Id, "email", userInfo.Email)
+		p.API.LogInfo("Linking existing user to OIDC", "user_id", user.Id, "email", userInfo.Email,
+			"previous_auth_service", user.AuthService, "previous_auth_data", user.GetAuthData())
 		_, updateErr := p.API.UpdateUserAuth(user.Id, &model.UserAuth{
 			AuthService: AuthService,
 			AuthData:    model.NewPointer(userInfo.Subject),
@@ -603,6 +613,14 @@ func (p *Plugin) getOrCreateUser(userInfo *OIDCUserInfo, config *Configuration) 
 		if updateErr != nil {
 			return nil, fmt.Errorf("failed to link user to OIDC: %s", updateErr.Error())
 		}
+		if user.AuthService == AuthService && user.GetAuthData() != "" {
+			// re-linked from a previous subject (identity provider switch): that subject must not keep logging into the account
+			oldKey := KVOIDCUserPrefix + user.GetAuthData()
+			if delErr := p.API.KVDelete(oldKey); delErr != nil {
+				p.API.LogWarn("Failed to delete previous OIDC user mapping", "key", oldKey, "error", delErr.Error())
+			}
+		}
+		user.AuthService, user.AuthData = AuthService, model.NewPointer(userInfo.Subject)
 		// Store OIDC subject → user ID mapping
 		if setErr := p.API.KVSet(kvKey, []byte(user.Id)); setErr != nil {
 			p.API.LogWarn("Failed to store OIDC user mapping", "key", kvKey, "error", setErr.Error())

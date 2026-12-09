@@ -90,6 +90,7 @@ func (p *Plugin) OnActivate() error {
 	}
 
 	p.initRouter()
+	p.migrateLegacyAutoLinkConfig()
 
 	cfg := p.getConfiguration()
 	if cfg.Enable {
@@ -136,6 +137,9 @@ func (p *Plugin) OnConfigurationChange() error {
 	p.clearOIDCProvider() // clear old config to prevent stale, outdated config in case the newly saved one is invalid
 
 	if configuration.Enable {
+		for _, warning := range configuration.autoLinkWarnings() {
+			p.API.LogWarn("OIDC auto-link: " + warning)
+		}
 		if err := configuration.IsValid(); err != nil {
 			p.API.LogWarn("OIDC configuration invalid", "error", err.Error())
 			return nil

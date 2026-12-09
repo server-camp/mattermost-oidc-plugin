@@ -30,9 +30,14 @@ type Configuration struct {
 	EmailVerifiedClaim   string `json:"EmailVerifiedClaim"`
 	RequireEmailVerified bool   `json:"RequireEmailVerified"`
 	AutoCreateAccounts   bool   `json:"AutoCreateAccounts"`
-	AutoLinkByEmail      bool   `json:"AutoLinkByEmail"`
+	AutoLinkMode         string `json:"AutoLinkMode"`
+	AutoLinkMigrateFrom  string `json:"AutoLinkMigrateFrom"`
 	AutoUpdateUsername   bool   `json:"AutoUpdateUsername"`
 	DefaultTeam          string `json:"DefaultTeam"`
+
+	// AutoLinkByEmail is the boolean setting replaced by AutoLinkMode. It is only
+	// read to derive AutoLinkMode for configurations saved by older versions.
+	AutoLinkByEmail bool `json:"AutoLinkByEmail"`
 }
 
 // IsValid checks that all required configuration fields are present.

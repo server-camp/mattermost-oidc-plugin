@@ -137,13 +137,24 @@ Go to **System Console → Plugins → OIDC Authentication**:
 | **Email Verified Claim**                 | OIDC claim for email verification | _(empty, set to `email_verified` to enable)_          |
 | **Require Email Verified**               | Reject login if claim is not true | `false`                                               |
 | **Auto-Create Accounts**                 | Automatically create new accounts | `true`                                                |
-| **Auto-Link Existing Accounts by Email** | Link existing accounts by email   | `false`                                               |
+| **Auto-Link Existing Accounts by Email** | Off, local accounts, or migration | `Local accounts only`                                 |
+| **Migrate Accounts From**                | Login methods to migrate from     | `GitLab`                                              |
 | **Update Usernames on Login**            | Rename to the username claim      | `false`                                               |
 | **Default Team**                         | Team slug for new users           | `main`                                                |
 
-When **Auto-Link Existing Accounts by Email** is enabled, consider also enabling **Require Email Verified** after setting **Email Verified Claim** to `email_verified` (or your provider's claim name) if your identity provider sends that claim. This prevents linking to an existing account via an unverified email address.
+#### Linking existing accounts
 
-Auto-linking only moves local email/password accounts over to OIDC. An account that already logs in through another method (LDAP, SAML, an OAuth provider, or a different OIDC subject) is never re-linked; the login is refused and logged instead. Linking itself trusts the email claim on first contact, so enable the setting only if your identity provider enforces unique email addresses that users cannot change themselves — otherwise a second provider user could claim a local account that shares their address.
+**Auto-Link Existing Accounts by Email** decides whether the first OIDC login of a subject the plugin doesn't know yet may take over an existing Mattermost account with the same email address:
+
+- **Off**: never; the login is refused.
+- **Local accounts only**: local email/password accounts are moved to OIDC. Accounts that log in through another method are refused and the refusal is logged.
+- **Migration**: additionally moves accounts of the login methods ticked under **Migrate Accounts From** (GitLab, Mattermost's built-in OpenID Connect, Google, Entra ID / Office 365, SAML, AD/LDAP, magic-link guests). Use it to move a server from GitLab SSO or another login method to this plugin, then switch back to **Local accounts only**. While it is active, the server log reminds you on every start.
+
+Once an account is linked to an OIDC subject, it belongs to that subject: another subject with the same email address can never take it over. The only exception is ticking **OIDC (this plugin)**, which is meant for switching the identity provider, when every user gets a new subject. The previous subject then loses access to the account.
+
+Linking trusts the email claim on first contact, so only enable it if your identity provider enforces unique email addresses that users cannot change themselves. Otherwise a second provider user could claim an account that shares their address. Consider also enabling **Require Email Verified** after setting **Email Verified Claim** to `email_verified` (or your provider's claim name) if your identity provider sends that claim.
+
+Configurations from versions before 0.9 are converted on the first start: the former on/off setting becomes **Local accounts only** or **Off**, which is what it did since 0.8.0. **Migration** is never chosen automatically.
 
 Usernames are set when an account is created. With **Update Usernames on Login** enabled, a username changed at the identity provider reaches Mattermost the next time that person logs in, as it does for Mattermost's built-in OAuth providers. The account keeps its current name, and the server log records why, when the new name is taken by another account or is not a valid Mattermost username (reserved names such as `system` and `all` are refused). An account created as `joe_ab12cd` because `joe` was taken keeps that name until `joe` is free. If the provider does not send the username claim, the name derived from the email address is never applied to existing accounts. Mattermost sends its usual username-change email.
 
