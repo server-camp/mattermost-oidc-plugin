@@ -2,6 +2,7 @@ package main
 
 import (
 	"net"
+	"net/http"
 	"net/url"
 	"os"
 	"strings"
@@ -54,4 +55,41 @@ func isSameOrigin(a, b string) bool {
 	}
 	ao := getNormalizedOrigin(au)
 	return ao != "" && ao == getNormalizedOrigin(bu)
+}
+
+func firstHeaderVal(v string) string {
+	if i := strings.IndexByte(v, ','); i >= 0 {
+		v = v[:i]
+	}
+	return strings.TrimSpace(v)
+}
+
+// getRequestOrigin returns the client-facing origin ("scheme://host[:port]") of r from forwarding headers or the request itself, or "" if it cannot be determined.
+func getRequestOrigin(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
+	proto := strings.ToLower(firstHeaderVal(r.Header.Get("X-Forwarded-Proto")))
+	if proto != "" {
+		if proto != "http" && proto != "https" {
+			return ""
+		}
+	} else if r.TLS != nil {
+		proto = "https"
+	} else {
+		proto = "http"
+	}
+
+	host := firstHeaderVal(r.Header.Get("X-Forwarded-Host"))
+	if host == "" {
+		host = r.Host
+	}
+	if host == "" {
+		return ""
+	}
+	u, err := url.Parse(proto + "://" + host)
+	if err != nil || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" || u.Hostname() == "" {
+		return ""
+	}
+	return getNormalizedOrigin(u)
 }

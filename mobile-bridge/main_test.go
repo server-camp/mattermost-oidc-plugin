@@ -346,6 +346,41 @@ func TestDesktopConnectRewrite(t *testing.T) {
 		}
 	})
 
+	t.Run("client forwarding headers match same-origin even when SiteURL scheme differs", func(t *testing.T) {
+		freshRedirects(t)
+		cfg := baseConfig()
+		upstream := newConnectUpstream(t, "http://mattermost.localhost", idp)
+		defer upstream.Close()
+		cfg.upstream = upstream.URL
+
+		shim := httptest.NewServer(newHandler(cfg, &http.Client{Timeout: 5 * time.Second}, &buttonCache{ttl: time.Minute}))
+		defer shim.Close()
+
+		req, err := http.NewRequest(http.MethodGet, shim.URL+cfg.pluginConnectPath+"?desktop_challenge=abc", nil)
+		if err != nil {
+			t.Fatalf("new request failed: %v", err)
+		}
+		req.Header.Set("X-Forwarded-Proto", "https")
+		req.Header.Set("X-Forwarded-Host", "mattermost.localhost")
+
+		resp, err := noRedirectClient().Do(req)
+		if err != nil {
+			t.Fatalf("connect request failed: %v", err)
+		}
+		defer resp.Body.Close()
+		var m map[string]any
+		if err := json.NewDecoder(resp.Body).Decode(&m); err != nil {
+			t.Fatalf("decode connect response: %v", err)
+		}
+		startURL, _ := m["authorize_url"].(string)
+		if !strings.HasPrefix(startURL, desktopStartPath+"?token=") {
+			t.Fatalf("authorize_url = %q, want %s?token=…", startURL, desktopStartPath)
+		}
+		if m["authorize_url_external"] != true {
+			t.Errorf("authorize_url_external = %v, want true", m["authorize_url_external"])
+		}
+	})
+
 	t.Run("missing SiteURL keeps legacy always-shunt behavior", func(t *testing.T) {
 		freshRedirects(t)
 		cfg := baseConfig()

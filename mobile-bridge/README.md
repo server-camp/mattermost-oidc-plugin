@@ -48,7 +48,7 @@ To opt in, additionally route these two paths to the shim (they are marked *opti
 - `GET /plugins/mattermost-oidc/oauth2/connect` — only a `desktop_challenge` response **whose authorize URL is on the Mattermost origin** is rewritten. Web and mobile connect requests, and desktop logins against a cross-origin IdP, pass through untouched.
 - `GET /oauth/start` — unrolls the token (unknown/expired token → 410).
 
-The shim takes the Mattermost origin from the public client config (`SiteURL`). If that lookup fails, it keeps the previous always-shunt behavior. Cross-origin desktop logins pass through untouched.
+The shim determines the Mattermost origin from the inbound request's forwarding headers (`X-Forwarded-Proto`, `X-Forwarded-Host` / `Host`) or the public client config (`SiteURL`). If `SiteURL` lookup fails, it keeps the previous always-shunt behavior. Cross-origin desktop logins pass through untouched.
 
 ## Requirements
 
@@ -100,12 +100,22 @@ In case your IdP / OIDC provider runs under the same origin (at a subpath) as th
 
 ```nginx
 # two intercepted routes → shim
-location = /api/v4/config/client      { proxy_pass http://mobile-bridge:8066; }
+location = /api/v4/config/client {
+    proxy_pass http://mobile-bridge:8066;
+    proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header Host              $http_host;
+}
 location = /oauth/openid/mobile_login { proxy_pass http://mobile-bridge:8066; }
 
 # optional: only needed when the IdP is on the Mattermost origin (e.g. served under a subpath)
-location = /plugins/mattermost-oidc/oauth2/connect { proxy_pass http://mobile-bridge:8066; }
-location = /oauth/start                            { proxy_pass http://mobile-bridge:8066; }
+location = /plugins/mattermost-oidc/oauth2/connect {
+    proxy_pass http://mobile-bridge:8066;
+    proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header Host              $http_host;
+}
+location = /oauth/start { proxy_pass http://mobile-bridge:8066; }
 
 # everything else → Mattermost (keep your existing config block, incl. websocket)
 location / {

@@ -110,6 +110,9 @@ type desktopRedirectsStore struct {
 // SetURL may prepend UPSTREAM's path prefix to the outbound URL, so response handlers must not compare against resp.Request.URL.Path.
 type requestPathKey struct{}
 
+// clientOriginKey carries the client-facing origin of the inbound request from Rewrite to ModifyResponse (SetURL overwrites Host on the outbound request).
+type clientOriginKey struct{}
+
 // desktopRedirects is the process-wide token registry mapping "start" token for desktop app logins back to the actual connect URLs.
 var desktopRedirects = newDesktopRedirects()
 
@@ -279,8 +282,10 @@ func newHandler(cfg config, client *http.Client, cache *buttonCache) http.Handle
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.SetURL(target)  // route to upstream (also sets the Host header)
 			pr.SetXForwarded() // add X-Forwarded-For/-Host/-Proto (Rewrite omits these)
-			// Keep the public route path, because SetURL may otherwise prepend UPSTREAM's path prefix if there is any
-			pr.Out = pr.Out.WithContext(context.WithValue(pr.Out.Context(), requestPathKey{}, pr.In.URL.Path))
+			// Keep the public route path and client-facing origin, because SetURL overwrites Host and may prepend UPSTREAM's path prefix.
+			ctx := context.WithValue(pr.Out.Context(), requestPathKey{}, pr.In.URL.Path)
+			ctx = context.WithValue(ctx, clientOriginKey{}, getRequestOrigin(pr.In))
+			pr.Out = pr.Out.WithContext(ctx)
 			if matchesMobileUA(pr.Out.Header.Get("User-Agent"), cfg.mobileUAMatch) || isDesktopConnect(pr.In.URL.Path, pr.In.URL.Query(), cfg) {
 				pr.Out.Header.Set("Accept-Encoding", "identity")
 			}
@@ -421,6 +426,17 @@ func getRequestPath(r *http.Request) string {
 	return r.URL.Path
 }
 
+// getClientOrigin returns the client-facing origin captured from the inbound request.
+func getClientOrigin(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
+	if o, ok := r.Context().Value(clientOriginKey{}).(string); ok {
+		return o
+	}
+	return ""
+}
+
 // isDesktopConnect reports whether path and query belong to the plugin connect call made by the webapp's desktop flow (identified by its desktop_challenge parameter).
 func isDesktopConnect(path string, query url.Values, cfg config) bool {
 	return cfg.pluginConnectPath != "" && path == cfg.pluginConnectPath && query.Get("desktop_challenge") != ""
@@ -454,18 +470,25 @@ func rewriteDesktopConnect(cfg config, client *http.Client, resp *http.Response)
 
 	authorizeURL, _ := m["authorize_url"].(string)
 
-	// Only shunt same-origin IdP authorize URLs. Mattermost's client config carries the public SiteURL.
-	// If that lookup fails, fall back to "always-shunt" behavior so deployments without it don't regress.
-	siteURL, siteErr := fetchSiteURL(cfg, client)
-	if siteErr == nil && !isSameOrigin(authorizeURL, siteURL) {
+	// Only shunt same-origin IdP authorize URLs. Prefer the inbound request's client-facing origin (e.g. X-Forwarded-Proto + X-Forwarded-Host / Host)
+	// so TLS-terminating proxies or mismatched SiteURLs still match what the Desktop app sees. Fall back to Mattermost's public SiteURL (or always-shunt if unavailable).
+	clientOrigin := getClientOrigin(resp.Request)
+	if clientOrigin != "" && isSameOrigin(authorizeURL, clientOrigin) {
 		if cfg.debug {
-			log.Printf("desktop connect: authorize_url %q is not on Mattermost origin %q, passing through", authorizeURL, siteURL)
+			log.Printf("desktop connect: authorize_url %q matches client origin %q, shunting", authorizeURL, clientOrigin)
 		}
-		resetBody(resp, body)
-		return nil
-	}
-	if siteErr != nil && cfg.debug {
-		log.Printf("desktop connect: client-config SiteURL unavailable (%v), shunting", siteErr)
+	} else {
+		siteURL, siteErr := fetchSiteURL(cfg, client)
+		if siteErr == nil && !isSameOrigin(authorizeURL, siteURL) {
+			if cfg.debug {
+				log.Printf("desktop connect: authorize_url %q is not on Mattermost origin %q (or client origin %q), passing through", authorizeURL, siteURL, clientOrigin)
+			}
+			resetBody(resp, body)
+			return nil
+		}
+		if siteErr != nil && cfg.debug {
+			log.Printf("desktop connect: client-config SiteURL unavailable (%v), shunting", siteErr)
+		}
 	}
 
 	token := desktopRedirects.add(authorizeURL) // "" unless absolute http(s)
