@@ -480,6 +480,8 @@ func rewriteDesktopConnect(cfg config, client *http.Client, resp *http.Response)
 		log.Printf("desktop connect: authorize_url shunted to %s?token=…", desktopStartPath)
 	}
 
+	// TODO(#52): desktopStartPath is root-relative, so for Mattermost served under a SiteURL subpath, include that prefix here
+	// (or resolve against the login page in the webapp) so the /oauth/start route is reachable
 	m["authorize_url"] = desktopStartPath + "?token=" + token
 	m["authorize_url_external"] = true
 
