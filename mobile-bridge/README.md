@@ -80,6 +80,7 @@ docker run -p 8066:8066 -e UPSTREAM=http://mattermost:8065 -e OPENID_BUTTON_TEXT
 | `MOBILE_UA_MATCH`     | `Mattermost Mobile/`                      | UA substring that marks the native app                                          |
 | `OPENID_BUTTON_TEXT`  | *(empty → auto)*                          | Button label. Empty = pulled from the plugin config; set to force a fixed value |
 | `OPENID_BUTTON_COLOR` | *(empty → auto)*                          | Button color. Empty = pulled from the plugin config                             |
+| `DESKTOP_SIGNING_KEY` | *(empty → random)*                        | Optional HMAC key for `/oauth/start` tokens. Set to retain tokens across restarts |
 | `DEBUG`               | *(empty)*                                 | Set to `1` for verbose logs (UA matching and desktop-shunt decisions)            |
 
 Route matching uses the **public** paths (`/api/v4/config/client`, `/plugins/.../connect`);

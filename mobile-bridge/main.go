@@ -26,11 +26,11 @@
 //     Same-origin IdP workaround for the desktop app (#52): an authorize URL
 //     sharing the Mattermost origin would be opened in-app by Electron, not in
 //     the system browser. Only such a same-origin authorize URL is rewritten to
-//     a relative /oauth/start?token=… URL (an Electron-external path) bound in
-//     memory to the original URL, which is 302'd on the next hop. Cross-origin
-//     authorize URLs pass through untouched, so those desktop logins keep their
-//     direct flow and do not depend on this shim's token registry. Both routes
-//     only see traffic if the operator routes them to the shim.
+//     a relative /oauth/start?token=… URL (an Electron-external path) carrying an
+//     HMAC-signed, short-lived token for the original URL, which is 302'd on the
+//     next hop. Cross-origin authorize URLs pass through untouched, so those
+//     desktop logins keep their direct flow. Both routes only see traffic if the
+//     operator routes them to the shim.
 //
 // IMPORTANT: this deliberately spoofs the EnableSignUpWithOpenId flag that the
 // Enterprise license normally gates. That is a licensing decision the operator
@@ -40,8 +40,10 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
 	"crypto/rand"
-	"encoding/hex"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -64,7 +66,6 @@ const (
 	// ("oauth", …), since that is what makes the desktop app open the URL in the system browser (see issue #52).
 	desktopStartPath   = "/oauth/start"
 	desktopRedirectTTL = 10 * time.Minute // mirrors the plugin's state expiry
-	desktopRedirectMax = 4096
 )
 
 type config struct {
@@ -75,6 +76,7 @@ type config struct {
 	mobileUAMatch     string
 	openIDButtonText  string
 	openIDButtonColor string
+	desktopSigningKey []byte
 	debug             bool
 }
 
@@ -94,16 +96,10 @@ type buttonCache struct {
 	ok        bool
 }
 
-// desktopRedirect binds an opaque one-hop token to the authorize URL the plugin minted for a desktop login moments earlier.
-type desktopRedirect struct {
-	target    string
-	expiresAt time.Time
-}
-
-// desktopRedirectsStore is an in-memory, TTL-bounded, size-capped registry of desktop-start tokens.
-type desktopRedirectsStore struct {
-	mu      sync.Mutex
-	entries map[string]desktopRedirect
+// desktopTokenPayload is the signed payload carried in /oauth/start?token=…
+type desktopTokenPayload struct {
+	Target    string `json:"u"`
+	ExpiresAt int64  `json:"exp"`
 }
 
 // requestPathKey carries the public (inbound) route path from Rewrite to ModifyResponse.
@@ -113,10 +109,12 @@ type requestPathKey struct{}
 // clientOriginKey carries the client-facing origin of the inbound request from Rewrite to ModifyResponse (SetURL overwrites Host on the outbound request).
 type clientOriginKey struct{}
 
-// desktopRedirects is the process-wide token registry mapping "start" token for desktop app logins back to the actual connect URLs.
-var desktopRedirects = newDesktopRedirects()
-
 func loadConfig() config {
+	var signingKey []byte
+	if k := os.Getenv("DESKTOP_SIGNING_KEY"); k != "" {
+		signingKey = []byte(k)
+	}
+
 	return config{
 		listen:            envOr("LISTEN", ":8066"),
 		upstream:          strings.TrimRight(envOr("UPSTREAM", "http://127.0.0.1:8065"), "/"),
@@ -127,12 +125,9 @@ func loadConfig() config {
 		// plugin's public config. Set the env vars only to force a fixed value.
 		openIDButtonText:  os.Getenv("OPENID_BUTTON_TEXT"),
 		openIDButtonColor: os.Getenv("OPENID_BUTTON_COLOR"),
+		desktopSigningKey: signingKey,
 		debug:             os.Getenv("DEBUG") != "",
 	}
-}
-
-func newDesktopRedirects() *desktopRedirectsStore {
-	return &desktopRedirectsStore{entries: make(map[string]desktopRedirect)}
 }
 
 func (c *buttonCache) get(cfg config, client *http.Client) (pluginPublicConfig, bool) {
@@ -221,47 +216,51 @@ func fetchSiteURL(cfg config, client *http.Client) (string, error) {
 	return siteURL, nil
 }
 
-// add stores target and returns its token ("" for a non-http(s) target).
-func (r *desktopRedirectsStore) add(target string) string {
-	u, err := url.Parse(target)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+// signDesktopToken encodes target and an expiry timestamp into an HMAC-signed token ("" for non-http(s) targets).
+func signDesktopToken(key []byte, target string, expiresAt time.Time) string {
+	if len(key) == 0 || !isValidHTTPTarget(target) {
 		return ""
 	}
-	raw := make([]byte, 16)
-	if _, err := rand.Read(raw); err != nil {
-		log.Printf("desktop token generation failed: %v", err)
+	payload, err := json.Marshal(desktopTokenPayload{
+		Target:    target,
+		ExpiresAt: expiresAt.UnixMilli(),
+	})
+	if err != nil {
 		return ""
 	}
-	token := hex.EncodeToString(raw)
-
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	now := time.Now()
-	for t, e := range r.entries {
-		if now.After(e.expiresAt) {
-			delete(r.entries, t)
-		}
-	}
-	if len(r.entries) >= desktopRedirectMax {
-		return "" // fail
-	}
-	r.entries[token] = desktopRedirect{target: target, expiresAt: now.Add(desktopRedirectTTL)}
-	return token
+	encoded := base64.RawURLEncoding.EncodeToString(payload)
+	sig := base64.RawURLEncoding.EncodeToString(hmacSHA256(key, encoded))
+	return encoded + "." + sig
 }
 
-// get resolves a token to its target, strictly single-use: token is consumed on every lookup, so a miss, a repeat, or an expired token all fail.
-func (r *desktopRedirectsStore) get(token string) (string, bool) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	e, ok := r.entries[token]
-	if !ok {
+// verifyDesktopToken validates the token's HMAC signature, expiry, and target URL scheme.
+func verifyDesktopToken(key []byte, token string, now time.Time) (string, bool) {
+	if len(key) == 0 || token == "" {
 		return "", false
 	}
-	delete(r.entries, token)
-	if time.Now().After(e.expiresAt) {
+	encoded, sigStr, ok := strings.Cut(token, ".")
+	if !ok || encoded == "" || sigStr == "" {
 		return "", false
 	}
-	return e.target, true
+	sig, err := base64.RawURLEncoding.DecodeString(sigStr)
+	if err != nil || len(sig) != sha256.Size {
+		return "", false
+	}
+	if !hmac.Equal(sig, hmacSHA256(key, encoded)) {
+		return "", false
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(encoded)
+	if err != nil {
+		return "", false
+	}
+	var p desktopTokenPayload
+	if err := json.Unmarshal(raw, &p); err != nil {
+		return "", false
+	}
+	if now.After(time.UnixMilli(p.ExpiresAt)) || !isValidHTTPTarget(p.Target) {
+		return "", false
+	}
+	return p.Target, true
 }
 
 // newHandler builds the shim's HTTP handler: a reverse proxy for the client-config
@@ -273,6 +272,15 @@ func newHandler(cfg config, client *http.Client, cache *buttonCache) http.Handle
 	target, err := url.Parse(cfg.upstream)
 	if err != nil {
 		log.Fatalf("invalid UPSTREAM %q: %v", cfg.upstream, err)
+	}
+
+	// generate random signing key if none is given via config
+	if len(cfg.desktopSigningKey) == 0 {
+		key := make([]byte, 32)
+		if _, err := rand.Read(key); err != nil {
+			log.Fatalf("failed to generate desktop signing key: %v", err)
+		}
+		cfg.desktopSigningKey = key
 	}
 
 	// Reverse proxy for /api/v4/config/client and the plugin connect endpoint.
@@ -444,9 +452,9 @@ func isDesktopConnect(path string, query url.Values, cfg config) bool {
 
 // rewriteDesktopConnect implements the shunt for the desktop connect response:
 // when the plugin's JSON carries an absolute http(s) authorize_url **on the Mattermost origin**,
-// register it under a fresh token and hand back the relative /oauth/start URL plus an authorize_url_external flag
+// sign it into a short-lived token and hand back the relative /oauth/start URL plus an authorize_url_external flag
 // (the webapp's contract field for "this same-origin URL is a system-browser hop, not the broken in-app case").
-// A cross-origin authorize URL is left untouched so those desktop logins keep working directly, without the bridge's single-use token registry.
+// A cross-origin authorize URL is left untouched so those desktop logins keep working directly.
 // Every other response — non-200, non-JSON, missing/relative authorize_url, or a request without desktop_challenge — passes through untouched.
 func rewriteDesktopConnect(cfg config, client *http.Client, resp *http.Response) error {
 	if !isDesktopConnect(getRequestPath(resp.Request), resp.Request.URL.Query(), cfg) || resp.StatusCode != http.StatusOK {
@@ -491,10 +499,10 @@ func rewriteDesktopConnect(cfg config, client *http.Client, resp *http.Response)
 		}
 	}
 
-	token := desktopRedirects.add(authorizeURL) // "" unless absolute http(s)
+	token := signDesktopToken(cfg.desktopSigningKey, authorizeURL, time.Now().Add(desktopRedirectTTL)) // "" unless absolute http(s)
 	if token == "" {
 		if cfg.debug {
-			log.Printf("desktop connect: authorize_url rejected (invalid or registry full), passing through")
+			log.Printf("desktop connect: authorize_url rejected (invalid URL), passing through")
 		}
 		resetBody(resp, body)
 		return nil
@@ -524,10 +532,10 @@ func handleDesktopStart(cfg config, w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	target, ok := desktopRedirects.get(r.URL.Query().Get("token"))
+	target, ok := verifyDesktopToken(cfg.desktopSigningKey, r.URL.Query().Get("token"), time.Now())
 	if !ok {
 		if cfg.debug {
-			log.Printf("desktop start: unknown or expired token")
+			log.Printf("desktop start: invalid or expired token")
 		}
 		http.Error(w, "unknown or expired desktop login", http.StatusGone)
 		return

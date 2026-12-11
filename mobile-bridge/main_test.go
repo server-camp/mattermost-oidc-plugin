@@ -2,7 +2,6 @@ package main
 
 import (
 	"encoding/json"
-	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -82,20 +81,12 @@ func newTestUpstream(enable bool) *httptest.Server {
 	}))
 }
 
-// noRedirectClient returns a client that surfaces desktopRedirects (302/410/405) as
+// noRedirectClient returns a client that surfaces /oauth/start (302/410/405) as
 // responses instead of following them.
 func noRedirectClient() *http.Client {
 	return &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error {
 		return http.ErrUseLastResponse
 	}}
-}
-
-// freshRedirects swaps in an empty token registry for the test's duration.
-func freshRedirects(t *testing.T) {
-	t.Helper()
-	old := desktopRedirects
-	desktopRedirects = newDesktopRedirects()
-	t.Cleanup(func() { desktopRedirects = old })
 }
 
 // getClientConfig runs a request through the shim (with a plugin reporting the
@@ -262,7 +253,6 @@ func TestDesktopConnectRewrite(t *testing.T) {
 	}
 
 	t.Run("same-origin authorize_url shunted through /oauth/start", func(t *testing.T) {
-		freshRedirects(t)
 		cfg := baseConfig()
 		upstream := newConnectUpstream(t, mattermostOrigin, idp)
 		defer upstream.Close()
@@ -304,19 +294,18 @@ func TestDesktopConnectRewrite(t *testing.T) {
 			t.Errorf("start Cache-Control = %q, want no-store", start.Header.Get("Cache-Control"))
 		}
 
-		// Strict single-use: replaying the same shunt URL is a 410.
-		replay, err := noRedirectClient().Get(shim.URL + startURL)
+		// Tampering with the signed token yields 410.
+		tampered, err := noRedirectClient().Get(shim.URL + startURL + "x")
 		if err != nil {
-			t.Fatalf("replay request failed: %v", err)
+			t.Fatalf("tampered request failed: %v", err)
 		}
-		defer replay.Body.Close()
-		if replay.StatusCode != http.StatusGone {
-			t.Errorf("replay status = %d, want %d", replay.StatusCode, http.StatusGone)
+		defer tampered.Body.Close()
+		if tampered.StatusCode != http.StatusGone {
+			t.Errorf("tampered status = %d, want %d", tampered.StatusCode, http.StatusGone)
 		}
 	})
 
 	t.Run("cross-origin authorize_url passes through untouched", func(t *testing.T) {
-		freshRedirects(t)
 		cfg := baseConfig()
 		crossOrigin := "https://idp.example/authorize?client_id=x&state=s"
 		upstream := newConnectUpstream(t, mattermostOrigin, crossOrigin)
@@ -341,13 +330,9 @@ func TestDesktopConnectRewrite(t *testing.T) {
 		if _, ok := m["authorize_url_external"]; ok {
 			t.Errorf("authorize_url_external should not be set for a cross-origin URL")
 		}
-		if n := len(desktopRedirects.entries); n != 0 {
-			t.Errorf("registry has %d entries, want none for a cross-origin URL", n)
-		}
 	})
 
 	t.Run("client forwarding headers match same-origin even when SiteURL scheme differs", func(t *testing.T) {
-		freshRedirects(t)
 		cfg := baseConfig()
 		upstream := newConnectUpstream(t, "http://mattermost.localhost", idp)
 		defer upstream.Close()
@@ -382,7 +367,6 @@ func TestDesktopConnectRewrite(t *testing.T) {
 	})
 
 	t.Run("missing SiteURL keeps legacy always-shunt behavior", func(t *testing.T) {
-		freshRedirects(t)
 		cfg := baseConfig()
 		upstream := newConnectUpstream(t, "", idp)
 		defer upstream.Close()
@@ -521,14 +505,15 @@ func TestPrefixedUpstream(t *testing.T) {
 
 func TestHandleDesktopStart(t *testing.T) {
 	target := "https://idp.example/authorize?client_id=x"
+	key := []byte("0123456789abcdef0123456789abcdef")
+	cfg := config{desktopSigningKey: key}
 
-	t.Run("known token → 302 to target", func(t *testing.T) {
-		freshRedirects(t)
-		token := desktopRedirects.add(target)
+	t.Run("valid signed token → 302 to target", func(t *testing.T) {
+		token := signDesktopToken(key, target, time.Now().Add(time.Minute))
 
 		req := httptest.NewRequest(http.MethodGet, desktopStartPath+"?token="+token, nil)
 		rec := httptest.NewRecorder()
-		handleDesktopStart(config{}, rec, req)
+		handleDesktopStart(cfg, rec, req)
 
 		if rec.Code != http.StatusFound {
 			t.Fatalf("status = %d, want %d", rec.Code, http.StatusFound)
@@ -536,93 +521,66 @@ func TestHandleDesktopStart(t *testing.T) {
 		if loc := rec.Header().Get("Location"); loc != target {
 			t.Errorf("Location = %q, want %q", loc, target)
 		}
+	})
 
-		// Strict single-use: the same token does not resolve twice.
-		rec2 := httptest.NewRecorder()
-		req2 := httptest.NewRequest(http.MethodGet, desktopStartPath+"?token="+token, nil)
-		handleDesktopStart(config{}, rec2, req2)
-		if rec2.Code != http.StatusGone {
-			t.Errorf("replayed token status = %d, want %d", rec2.Code, http.StatusGone)
+	t.Run("shared signing key works across handler instances", func(t *testing.T) {
+		token := signDesktopToken(key, target, time.Now().Add(time.Minute))
+		otherCfg := baseConfig()
+		otherCfg.upstream = "http://127.0.0.1:1"
+		otherCfg.desktopSigningKey = key
+		otherShim := httptest.NewServer(newHandler(otherCfg, &http.Client{Timeout: time.Second}, &buttonCache{ttl: time.Minute}))
+		defer otherShim.Close()
+
+		resp, err := noRedirectClient().Get(otherShim.URL + desktopStartPath + "?token=" + token)
+		if err != nil {
+			t.Fatalf("start request failed: %v", err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusFound || resp.Header.Get("Location") != target {
+			t.Errorf("status=%d loc=%q, want 302 to %q", resp.StatusCode, resp.Header.Get("Location"), target)
 		}
 	})
 
-	t.Run("unknown token → 410", func(t *testing.T) {
-		freshRedirects(t)
-		req := httptest.NewRequest(http.MethodGet, desktopStartPath+"?token=deadbeef", nil)
-		rec := httptest.NewRecorder()
-		handleDesktopStart(config{}, rec, req)
-		if rec.Code != http.StatusGone {
-			t.Errorf("status = %d, want %d", rec.Code, http.StatusGone)
+	t.Run("invalid or tampered token → 410", func(t *testing.T) {
+		valid := signDesktopToken(key, target, time.Now().Add(time.Minute))
+		wrongKey := signDesktopToken([]byte("different-signing-key-32-bytes!!"), target, time.Now().Add(time.Minute))
+		for _, tok := range []string{"", "deadbeef", valid + "x", "x" + valid, wrongKey} {
+			req := httptest.NewRequest(http.MethodGet, desktopStartPath+"?token="+tok, nil)
+			rec := httptest.NewRecorder()
+			handleDesktopStart(cfg, rec, req)
+			if rec.Code != http.StatusGone {
+				t.Errorf("token %q status = %d, want %d", tok, rec.Code, http.StatusGone)
+			}
 		}
 	})
 
 	t.Run("expired token → 410", func(t *testing.T) {
-		freshRedirects(t)
-		desktopRedirects.entries["stale"] = desktopRedirect{target: target, expiresAt: time.Now().Add(-time.Second)}
+		token := signDesktopToken(key, target, time.Now().Add(-time.Second))
 
-		req := httptest.NewRequest(http.MethodGet, desktopStartPath+"?token=stale", nil)
+		req := httptest.NewRequest(http.MethodGet, desktopStartPath+"?token="+token, nil)
 		rec := httptest.NewRecorder()
-		handleDesktopStart(config{}, rec, req)
+		handleDesktopStart(cfg, rec, req)
 		if rec.Code != http.StatusGone {
 			t.Errorf("status = %d, want %d", rec.Code, http.StatusGone)
-		}
-		desktopRedirects.mu.Lock()
-		_, stillThere := desktopRedirects.entries["stale"]
-		desktopRedirects.mu.Unlock()
-		if stillThere {
-			t.Errorf("expired token was not consumed")
 		}
 	})
 
 	t.Run("non-GET → 405", func(t *testing.T) {
-		freshRedirects(t)
-		token := desktopRedirects.add(target)
+		token := signDesktopToken(key, target, time.Now().Add(time.Minute))
 
 		req := httptest.NewRequest(http.MethodPost, desktopStartPath+"?token="+token, nil)
 		rec := httptest.NewRecorder()
-		handleDesktopStart(config{}, rec, req)
+		handleDesktopStart(cfg, rec, req)
 		if rec.Code != http.StatusMethodNotAllowed {
 			t.Errorf("status = %d, want %d", rec.Code, http.StatusMethodNotAllowed)
 		}
 	})
 
-	t.Run("add rejects non-http(s) targets", func(t *testing.T) {
-		freshRedirects(t)
+	t.Run("signDesktopToken rejects non-http(s) targets", func(t *testing.T) {
 		for _, bad := range []string{"javascript:alert(1)", "/oauth/start?x=1", "://missing", ""} {
-			if tok := desktopRedirects.add(bad); tok != "" {
-				t.Errorf("add(%q) = token, want rejected", bad)
+			if tok := signDesktopToken(key, bad, time.Now().Add(time.Minute)); tok != "" {
+				t.Errorf("signDesktopToken(%q) = token, want rejected", bad)
 			}
-		}
-	})
-
-	t.Run("full registry rejects new tokens instead of evicting", func(t *testing.T) {
-		freshRedirects(t)
-		for i := 0; i < desktopRedirectMax; i++ {
-			if tok := desktopRedirects.add(fmt.Sprintf("https://idp.example/authorize?slot=%d", i)); tok == "" {
-				t.Fatalf("add failed at slot %d, want success up to the cap", i)
-			}
-		}
-		if tok := desktopRedirects.add(target); tok != "" {
-			t.Errorf("add on a full registry returned a token, want rejected")
-		}
-	})
-
-	t.Run("expired entries free slots again", func(t *testing.T) {
-		freshRedirects(t)
-		for i := 0; i < desktopRedirectMax; i++ {
-			desktopRedirects.add(fmt.Sprintf("https://idp.example/authorize?slot=%d", i))
-		}
-
-		// Force-expire every entry, then make room through the insert-time purge.
-		desktopRedirects.mu.Lock()
-		for tok, e := range desktopRedirects.entries {
-			e.expiresAt = time.Now().Add(-time.Second)
-			desktopRedirects.entries[tok] = e
-		}
-		desktopRedirects.mu.Unlock()
-
-		if tok := desktopRedirects.add(target); tok == "" {
-			t.Errorf("add after expiry failed, want success")
 		}
 	})
 }
