@@ -57,10 +57,18 @@ export async function startDesktopLogin({base, returnTo, env = window}) {
         if (!res.ok) {
             throw new Error(`HTTP ${res.status}`);
         }
-        const {authorize_url: authorizeUrl} = await res.json();
+        const {authorize_url: authorizeUrl, authorize_url_external: external} = await res.json();
+        if (typeof authorizeUrl !== 'string' || authorizeUrl === '') {
+            throw new Error('Missing authorize_url');
+        }
 
-        // The app would load a same-origin URL as the server itself.
-        if (new URL(authorizeUrl).origin === env.location.origin) {
+        // The app would load a same-origin URL as the server itself, unless the bridge vouches for it as a system-browser hop (same-origin IdP workaround, see issue #52).
+        // Everything else that we didn't intentionally mark as "please open this externally" keeps being reject like before.
+        const target = new URL(authorizeUrl, env.location.origin);
+        if (target.protocol !== 'http:' && target.protocol !== 'https:') {
+            throw new Error('Identity provider URL must use http(s)');
+        }
+        if (target.origin === env.location.origin && external !== true) {
             throw new Error('Identity provider must not share the server origin');
         }
         if (readVerifier(env) !== verifier) {

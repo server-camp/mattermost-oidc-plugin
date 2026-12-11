@@ -81,6 +81,14 @@ func newTestUpstream(enable bool) *httptest.Server {
 	}))
 }
 
+// noRedirectClient returns a client that surfaces /oauth/start (302/410/405) as
+// responses instead of following them.
+func noRedirectClient() *http.Client {
+	return &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}}
+}
+
 // getClientConfig runs a request through the shim (with a plugin reporting the
 // given enable state) and returns the decoded /api/v4/config/client JSON object.
 func getClientConfig(t *testing.T, cfg config, ua string, enable bool) map[string]string {
@@ -181,4 +189,398 @@ func TestHealthz(t *testing.T) {
 	if strings.TrimSpace(string(body)) != "ok" {
 		t.Errorf("healthz body = %q, want ok", body)
 	}
+}
+
+// connectThroughShim runs a GET against the shim's connect route and returns
+// the response status and its decoded JSON object (nil if the body is not JSON).
+// siteURL is served from the client-config route; pass "" to simulate an
+// upstream without one (the shim then keeps the legacy always-shunt behavior).
+func connectThroughShim(t *testing.T, cfg config, upstreamBody string, upstreamStatus int, query, siteURL string) (int, map[string]any) {
+	t.Helper()
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case clientConfigPath:
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]string{"SiteURL": siteURL})
+			return
+		case cfg.pluginConnectPath:
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(upstreamStatus)
+			_, _ = io.WriteString(w, upstreamBody)
+			return
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer upstream.Close()
+	cfg.upstream = upstream.URL
+
+	shim := httptest.NewServer(newHandler(cfg, &http.Client{Timeout: 5 * time.Second}, &buttonCache{ttl: time.Minute}))
+	defer shim.Close()
+
+	resp, err := noRedirectClient().Get(shim.URL + cfg.pluginConnectPath + query)
+	if err != nil {
+		t.Fatalf("connect request failed: %v", err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read connect response: %v", err)
+	}
+	var m map[string]any
+	_ = json.Unmarshal(body, &m) // non-JSON bodies surface as a nil map
+	return resp.StatusCode, m
+}
+
+func TestDesktopConnectRewrite(t *testing.T) {
+	const mattermostOrigin = "https://mattermost.localhost"
+	idp := mattermostOrigin + "/authorize?client_id=x&state=s"
+
+	// newConnectUpstream serves the client-config SiteURL and the connect JSON.
+	newConnectUpstream := func(t *testing.T, siteURL, authorizeURL string) *httptest.Server {
+		t.Helper()
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case clientConfigPath:
+				_ = json.NewEncoder(w).Encode(map[string]string{"SiteURL": siteURL})
+			case "/plugins/mattermost-oidc/oauth2/connect":
+				_, _ = io.WriteString(w, `{"authorize_url":"`+authorizeURL+`"}`)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+	}
+
+	t.Run("same-origin authorize_url shunted through /oauth/start", func(t *testing.T) {
+		cfg := baseConfig()
+		upstream := newConnectUpstream(t, mattermostOrigin, idp)
+		defer upstream.Close()
+		cfg.upstream = upstream.URL
+
+		shim := httptest.NewServer(newHandler(cfg, &http.Client{Timeout: 5 * time.Second}, &buttonCache{ttl: time.Minute}))
+		defer shim.Close()
+
+		resp, err := noRedirectClient().Get(shim.URL + cfg.pluginConnectPath + "?desktop_challenge=abc")
+		if err != nil {
+			t.Fatalf("connect request failed: %v", err)
+		}
+		defer resp.Body.Close()
+		var m map[string]any
+		if err := json.NewDecoder(resp.Body).Decode(&m); err != nil {
+			t.Fatalf("decode connect response: %v", err)
+		}
+		startURL, _ := m["authorize_url"].(string)
+		if !strings.HasPrefix(startURL, desktopStartPath+"?token=") {
+			t.Fatalf("authorize_url = %q, want %s?token=…", startURL, desktopStartPath)
+		}
+		if m["authorize_url_external"] != true {
+			t.Errorf("authorize_url_external = %v, want true", m["authorize_url_external"])
+		}
+
+		// The next hop unrolls the token back to the original authorize URL.
+		start, err := noRedirectClient().Get(shim.URL + startURL)
+		if err != nil {
+			t.Fatalf("start request failed: %v", err)
+		}
+		defer start.Body.Close()
+		if start.StatusCode != http.StatusFound {
+			t.Errorf("start status = %d, want %d", start.StatusCode, http.StatusFound)
+		}
+		if loc := start.Header.Get("Location"); loc != idp {
+			t.Errorf("start Location = %q, want %q", loc, idp)
+		}
+		if start.Header.Get("Cache-Control") != "no-store" {
+			t.Errorf("start Cache-Control = %q, want no-store", start.Header.Get("Cache-Control"))
+		}
+
+		// Tampering with the signed token yields 410.
+		tampered, err := noRedirectClient().Get(shim.URL + startURL + "x")
+		if err != nil {
+			t.Fatalf("tampered request failed: %v", err)
+		}
+		defer tampered.Body.Close()
+		if tampered.StatusCode != http.StatusGone {
+			t.Errorf("tampered status = %d, want %d", tampered.StatusCode, http.StatusGone)
+		}
+	})
+
+	t.Run("cross-origin authorize_url passes through untouched", func(t *testing.T) {
+		cfg := baseConfig()
+		crossOrigin := "https://idp.example/authorize?client_id=x&state=s"
+		upstream := newConnectUpstream(t, mattermostOrigin, crossOrigin)
+		defer upstream.Close()
+		cfg.upstream = upstream.URL
+
+		shim := httptest.NewServer(newHandler(cfg, &http.Client{Timeout: 5 * time.Second}, &buttonCache{ttl: time.Minute}))
+		defer shim.Close()
+
+		resp, err := noRedirectClient().Get(shim.URL + cfg.pluginConnectPath + "?desktop_challenge=abc")
+		if err != nil {
+			t.Fatalf("connect request failed: %v", err)
+		}
+		defer resp.Body.Close()
+		var m map[string]any
+		if err := json.NewDecoder(resp.Body).Decode(&m); err != nil {
+			t.Fatalf("decode connect response: %v", err)
+		}
+		if m["authorize_url"] != crossOrigin {
+			t.Errorf("authorize_url = %v, want untouched %q", m["authorize_url"], crossOrigin)
+		}
+		if _, ok := m["authorize_url_external"]; ok {
+			t.Errorf("authorize_url_external should not be set for a cross-origin URL")
+		}
+	})
+
+	t.Run("client forwarding headers match same-origin even when SiteURL scheme differs", func(t *testing.T) {
+		cfg := baseConfig()
+		upstream := newConnectUpstream(t, "http://mattermost.localhost", idp)
+		defer upstream.Close()
+		cfg.upstream = upstream.URL
+
+		shim := httptest.NewServer(newHandler(cfg, &http.Client{Timeout: 5 * time.Second}, &buttonCache{ttl: time.Minute}))
+		defer shim.Close()
+
+		req, err := http.NewRequest(http.MethodGet, shim.URL+cfg.pluginConnectPath+"?desktop_challenge=abc", nil)
+		if err != nil {
+			t.Fatalf("new request failed: %v", err)
+		}
+		req.Header.Set("X-Forwarded-Proto", "https")
+		req.Header.Set("X-Forwarded-Host", "mattermost.localhost")
+
+		resp, err := noRedirectClient().Do(req)
+		if err != nil {
+			t.Fatalf("connect request failed: %v", err)
+		}
+		defer resp.Body.Close()
+		var m map[string]any
+		if err := json.NewDecoder(resp.Body).Decode(&m); err != nil {
+			t.Fatalf("decode connect response: %v", err)
+		}
+		startURL, _ := m["authorize_url"].(string)
+		if !strings.HasPrefix(startURL, desktopStartPath+"?token=") {
+			t.Fatalf("authorize_url = %q, want %s?token=…", startURL, desktopStartPath)
+		}
+		if m["authorize_url_external"] != true {
+			t.Errorf("authorize_url_external = %v, want true", m["authorize_url_external"])
+		}
+	})
+
+	t.Run("missing SiteURL keeps legacy always-shunt behavior", func(t *testing.T) {
+		cfg := baseConfig()
+		upstream := newConnectUpstream(t, "", idp)
+		defer upstream.Close()
+		cfg.upstream = upstream.URL
+
+		shim := httptest.NewServer(newHandler(cfg, &http.Client{Timeout: 5 * time.Second}, &buttonCache{ttl: time.Minute}))
+		defer shim.Close()
+
+		resp, err := noRedirectClient().Get(shim.URL + cfg.pluginConnectPath + "?desktop_challenge=abc")
+		if err != nil {
+			t.Fatalf("connect request failed: %v", err)
+		}
+		defer resp.Body.Close()
+		var m map[string]any
+		if err := json.NewDecoder(resp.Body).Decode(&m); err != nil {
+			t.Fatalf("decode connect response: %v", err)
+		}
+		startURL, _ := m["authorize_url"].(string)
+		if !strings.HasPrefix(startURL, desktopStartPath+"?token=") {
+			t.Fatalf("authorize_url = %q, want %s?token=…", startURL, desktopStartPath)
+		}
+	})
+
+	t.Run("connect without desktop_challenge streams through (web/mobile)", func(t *testing.T) {
+		cfg := baseConfig()
+		_, m := connectThroughShim(t, cfg, `{"authorize_url":"`+idp+`"}`, http.StatusOK, "", "")
+		if m["authorize_url"] != idp {
+			t.Errorf("authorize_url = %v, want untouched %q", m["authorize_url"], idp)
+		}
+		if _, ok := m["authorize_url_external"]; ok {
+			t.Errorf("authorize_url_external should not be set without desktop_challenge")
+		}
+	})
+
+	t.Run("non-200 connect response untouched", func(t *testing.T) {
+		cfg := baseConfig()
+		_, m := connectThroughShim(t, cfg, `{"authorize_url":"`+idp+`"}`, http.StatusBadGateway, "?desktop_challenge=abc", "")
+		if m["authorize_url"] != idp {
+			t.Errorf("authorize_url = %v, want untouched %q", m["authorize_url"], idp)
+		}
+	})
+
+	t.Run("non-JSON connect body untouched", func(t *testing.T) {
+		cfg := baseConfig()
+		status, m := connectThroughShim(t, cfg, "not json", http.StatusOK, "?desktop_challenge=abc", "")
+		if status != http.StatusOK {
+			t.Errorf("status = %d, want 200 (passthrough)", status)
+		}
+		if m != nil {
+			t.Errorf("unexpected JSON %v, want nil (passthrough)", m)
+		}
+	})
+
+	t.Run("connect body without authorize_url untouched", func(t *testing.T) {
+		cfg := baseConfig()
+		_, m := connectThroughShim(t, cfg, `{"other":1}`, http.StatusOK, "?desktop_challenge=abc", "")
+		if m["other"] != float64(1) {
+			t.Errorf("other = %v, want 1 (passthrough)", m["other"])
+		}
+		if _, ok := m["authorize_url_external"]; ok {
+			t.Errorf("authorize_url_external should not be set without authorize_url")
+		}
+	})
+
+	t.Run("relative authorize_url untouched", func(t *testing.T) {
+		cfg := baseConfig()
+		_, m := connectThroughShim(t, cfg, `{"authorize_url":"/oauth/start?x=1"}`, http.StatusOK, "?desktop_challenge=abc", "")
+		if m["authorize_url"] != "/oauth/start?x=1" {
+			t.Errorf("authorize_url = %v, want untouched", m["authorize_url"])
+		}
+	})
+}
+
+func TestPrefixedUpstream(t *testing.T) {
+	const (
+		prefix           = "/mm"
+		mattermostOrigin = "https://mattermost.localhost"
+	)
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case prefix + clientConfigPath:
+			_ = json.NewEncoder(w).Encode(map[string]any{"SiteURL": mattermostOrigin})
+		case prefix + cfgPath:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"enable":       true,
+				"button_text":  "SSO Login",
+				"button_color": "#123456",
+			})
+		case prefix + "/plugins/mattermost-oidc/oauth2/connect":
+			_, _ = io.WriteString(w, `{"authorize_url":"`+mattermostOrigin+`/authorize?x=1"}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer upstream.Close()
+
+	cfg := baseConfig()
+	cfg.upstream = upstream.URL + prefix
+
+	shim := httptest.NewServer(newHandler(cfg, &http.Client{Timeout: 5 * time.Second}, &buttonCache{ttl: time.Minute}))
+	defer shim.Close()
+
+	// The client-config rewrite must still match the public route, not the prefixed upstream path.
+	req, _ := http.NewRequest(http.MethodGet, shim.URL+clientConfigPath, nil)
+	req.Header.Set("User-Agent", mobileUA)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("client-config request failed: %v", err)
+	}
+	defer resp.Body.Close()
+	var configMap map[string]string
+	if err := json.NewDecoder(resp.Body).Decode(&configMap); err != nil {
+		t.Fatalf("decode client config: %v", err)
+	}
+	if configMap["EnableSignUpWithOpenId"] != "true" {
+		t.Errorf("EnableSignUpWithOpenId = %q, want true", configMap["EnableSignUpWithOpenId"])
+	}
+
+	// The desktop shunt must also match the public connect path.
+	connectResp, err := noRedirectClient().Get(shim.URL + cfg.pluginConnectPath + "?desktop_challenge=abc")
+	if err != nil {
+		t.Fatalf("connect request failed: %v", err)
+	}
+	defer connectResp.Body.Close()
+	var m map[string]any
+	if err := json.NewDecoder(connectResp.Body).Decode(&m); err != nil {
+		t.Fatalf("decode connect response: %v", err)
+	}
+	startURL, _ := m["authorize_url"].(string)
+	if !strings.HasPrefix(startURL, desktopStartPath+"?token=") {
+		t.Errorf("authorize_url = %q, want %s?token=…", startURL, desktopStartPath)
+	}
+}
+
+func TestHandleDesktopStart(t *testing.T) {
+	target := "https://idp.example/authorize?client_id=x"
+	key := []byte("0123456789abcdef0123456789abcdef")
+	cfg := config{desktopSigningKey: key}
+
+	t.Run("valid signed token → 302 to target", func(t *testing.T) {
+		token := signDesktopToken(key, target, time.Now().Add(time.Minute))
+
+		req := httptest.NewRequest(http.MethodGet, desktopStartPath+"?token="+token, nil)
+		rec := httptest.NewRecorder()
+		handleDesktopStart(cfg, rec, req)
+
+		if rec.Code != http.StatusFound {
+			t.Fatalf("status = %d, want %d", rec.Code, http.StatusFound)
+		}
+		if loc := rec.Header().Get("Location"); loc != target {
+			t.Errorf("Location = %q, want %q", loc, target)
+		}
+	})
+
+	t.Run("shared signing key works across handler instances", func(t *testing.T) {
+		token := signDesktopToken(key, target, time.Now().Add(time.Minute))
+		otherCfg := baseConfig()
+		otherCfg.upstream = "http://127.0.0.1:1"
+		otherCfg.desktopSigningKey = key
+		otherShim := httptest.NewServer(newHandler(otherCfg, &http.Client{Timeout: time.Second}, &buttonCache{ttl: time.Minute}))
+		defer otherShim.Close()
+
+		resp, err := noRedirectClient().Get(otherShim.URL + desktopStartPath + "?token=" + token)
+		if err != nil {
+			t.Fatalf("start request failed: %v", err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusFound || resp.Header.Get("Location") != target {
+			t.Errorf("status=%d loc=%q, want 302 to %q", resp.StatusCode, resp.Header.Get("Location"), target)
+		}
+	})
+
+	t.Run("invalid or tampered token → 410", func(t *testing.T) {
+		valid := signDesktopToken(key, target, time.Now().Add(time.Minute))
+		wrongKey := signDesktopToken([]byte("different-signing-key-32-bytes!!"), target, time.Now().Add(time.Minute))
+		for _, tok := range []string{"", "deadbeef", valid + "x", "x" + valid, wrongKey} {
+			req := httptest.NewRequest(http.MethodGet, desktopStartPath+"?token="+tok, nil)
+			rec := httptest.NewRecorder()
+			handleDesktopStart(cfg, rec, req)
+			if rec.Code != http.StatusGone {
+				t.Errorf("token %q status = %d, want %d", tok, rec.Code, http.StatusGone)
+			}
+		}
+	})
+
+	t.Run("expired token → 410", func(t *testing.T) {
+		token := signDesktopToken(key, target, time.Now().Add(-time.Second))
+
+		req := httptest.NewRequest(http.MethodGet, desktopStartPath+"?token="+token, nil)
+		rec := httptest.NewRecorder()
+		handleDesktopStart(cfg, rec, req)
+		if rec.Code != http.StatusGone {
+			t.Errorf("status = %d, want %d", rec.Code, http.StatusGone)
+		}
+	})
+
+	t.Run("non-GET → 405", func(t *testing.T) {
+		token := signDesktopToken(key, target, time.Now().Add(time.Minute))
+
+		req := httptest.NewRequest(http.MethodPost, desktopStartPath+"?token="+token, nil)
+		rec := httptest.NewRecorder()
+		handleDesktopStart(cfg, rec, req)
+		if rec.Code != http.StatusMethodNotAllowed {
+			t.Errorf("status = %d, want %d", rec.Code, http.StatusMethodNotAllowed)
+		}
+	})
+
+	t.Run("signDesktopToken rejects non-http(s) targets", func(t *testing.T) {
+		for _, bad := range []string{"javascript:alert(1)", "/oauth/start?x=1", "://missing", ""} {
+			if tok := signDesktopToken(key, bad, time.Now().Add(time.Minute)); tok != "" {
+				t.Errorf("signDesktopToken(%q) = token, want rejected", bad)
+			}
+		}
+	})
 }

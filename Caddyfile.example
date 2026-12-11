@@ -5,7 +5,7 @@
 }
 
 :8000 {
-	@bridge path /api/v4/config/client /oauth/openid/mobile_login
+	@bridge path /api/v4/config/client /oauth/openid/mobile_login /plugins/mattermost-oidc/oauth2/connect /oauth/start
 	reverse_proxy @bridge localhost:8066
 	reverse_proxy localhost:8065
 }

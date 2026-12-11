@@ -81,6 +81,41 @@ test('start clears the verifier when the identity provider shares the server ori
     assert.equal(hasPendingDesktopLogin(env), false);
 });
 
+test('start opens a same-origin URL the bridge vouches for as external', async () => {
+    const url = 'https://mm.example/oauth/start?token=x';
+    const env = makeEnv({fetchResult: {ok: true, body: {authorize_url: url, authorize_url_external: true}}});
+    await startDesktopLogin({base: BASE, returnTo: '/', env});
+    assert.deepEqual(env.calls.open, [url]);
+    assert.equal(hasPendingDesktopLogin(env), true);
+});
+
+test('start opens a relative bridge shunt URL resolved against the server origin', async () => {
+    const env = makeEnv({fetchResult: {ok: true, body: {authorize_url: '/oauth/start?token=x', authorize_url_external: true}}});
+    await startDesktopLogin({base: BASE, returnTo: '/', env});
+    assert.deepEqual(env.calls.open, ['/oauth/start?token=x']);
+    assert.equal(new URL(env.calls.open[0], env.location.origin).origin, env.location.origin);
+});
+
+test('start refuses a non-http(s) authorize_url even when marked external', async () => {
+    const env = makeEnv({fetchResult: {ok: true, body: {authorize_url: 'javascript:alert(1)', authorize_url_external: true}}});
+    await assert.rejects(startDesktopLogin({base: BASE, returnTo: '/', env}), /http\(s\)/);
+    assert.equal(env.calls.open.length, 0);
+    assert.equal(hasPendingDesktopLogin(env), false);
+});
+
+test('start does not treat a truthy string as the external marker', async () => {
+    const env = makeEnv({fetchResult: {ok: true, body: {authorize_url: 'https://mm.example/oauth/start?token=x', authorize_url_external: 'true'}}});
+    await assert.rejects(startDesktopLogin({base: BASE, returnTo: '/', env}), /server origin/);
+    assert.equal(env.calls.open.length, 0);
+    assert.equal(hasPendingDesktopLogin(env), false);
+});
+
+test('start refuses a missing authorize_url', async () => {
+    const env = makeEnv({fetchResult: {ok: true, body: {}}});
+    await assert.rejects(startDesktopLogin({base: BASE, returnTo: '/', env}), /authorize_url/);
+    assert.equal(env.calls.open.length, 0);
+});
+
 test('start clears the verifier when the request fails', async () => {
     const env = makeEnv();
     env.fetch = async () => {

@@ -1,8 +1,9 @@
 # mobile-bridge
 
-A tiny reverse-proxy shim that lets the **native Mattermost mobile app** log in
-through the `mattermost-oidc` plugin — on a server (e.g. Mostlymatter) where the
-built-in OpenID provider is not enabled.
+A tiny reverse-proxy shim that lets the **native Mattermost mobile app** — and,
+with the same-origin shunt below, the **desktop app against a same-origin IdP** —
+log in through the `mattermost-oidc` plugin on a server (e.g. Mostlymatter)
+where the built-in OpenID provider is not enabled.
 
 ## ⚠️ Licensing note
 
@@ -38,6 +39,17 @@ flow (all inside the app's in-app browser / ASWebAuthenticationSession):
 Web and desktop clients are untouched (their config is passed through unchanged),
 so they keep using the plugin's own login button.
 
+## Same-origin IdP (served under subpath)
+
+If your OIDC provider lives **on the Mattermost origin** (e.g. `https://mm.example.org/auth/...` via Keycloak on another subpath), you will need the mobile bridge shim to additionally intercept the initial connect request, see [#52](https://github.com/server-camp/mattermost-oidc-plugin/issues/52) for details.
+
+To opt in, additionally route these two paths to the shim (they are marked *optional* in the [Ingress wiring](#ingress-wiring) examples below):
+
+- `GET /plugins/mattermost-oidc/oauth2/connect` — only a `desktop_challenge` response **whose authorize URL is on the Mattermost origin** is rewritten. Web and mobile connect requests, and desktop logins against a cross-origin IdP, pass through untouched.
+- `GET /oauth/start` — unrolls the token (unknown/expired token → 410).
+
+The shim determines the Mattermost origin from the inbound request's forwarding headers (`X-Forwarded-Proto`, `X-Forwarded-Host` / `Host`) or the public client config (`SiteURL`). If `SiteURL` lookup fails, it keeps the previous always-shunt behavior. Cross-origin desktop logins pass through untouched.
+
 ## Requirements
 
 - The `mattermost-oidc` plugin built from this repo (with the mobile-redirect
@@ -62,13 +74,18 @@ docker run -p 8066:8066 -e UPSTREAM=http://mattermost:8065 -e OPENID_BUTTON_TEXT
 | Var                   | Default                                   | Purpose                                                                         |
 |-----------------------|-------------------------------------------|---------------------------------------------------------------------------------|
 | `LISTEN`              | `:8066`                                   | Listen address                                                                  |
-| `UPSTREAM`            | `http://127.0.0.1:8065`                   | Internal Mattermost URL                                                         |
+| `UPSTREAM`            | `http://127.0.0.1:8065`                   | Internal Mattermost URL (may include a path prefix)                             |
 | `PLUGIN_CONNECT_PATH` | `/plugins/mattermost-oidc/oauth2/connect` | Plugin connect endpoint                                                         |
 | `PLUGIN_CONFIG_PATH`  | `/plugins/mattermost-oidc/api/v1/config`  | Plugin public-config endpoint (for auto button text/color)                      |
 | `MOBILE_UA_MATCH`     | `Mattermost Mobile/`                      | UA substring that marks the native app                                          |
 | `OPENID_BUTTON_TEXT`  | *(empty → auto)*                          | Button label. Empty = pulled from the plugin config; set to force a fixed value |
 | `OPENID_BUTTON_COLOR` | *(empty → auto)*                          | Button color. Empty = pulled from the plugin config                             |
-| `DEBUG`               | *(empty)*                                 | Set to `1` to log observed User-Agents                                          |
+| `DESKTOP_SIGNING_KEY` | *(empty → random)*                        | Optional HMAC key for `/oauth/start` tokens. Set to retain tokens across restarts |
+| `DEBUG`               | *(empty)*                                 | Set to `1` for verbose logs (UA matching and desktop-shunt decisions)            |
+
+Route matching uses the **public** paths (`/api/v4/config/client`, `/plugins/.../connect`);
+an `UPSTREAM` path prefix (e.g. `http://mattermost:8065/mm`) is preserved for the backend request
+and does not affect the route checks.
 
 When `OPENID_BUTTON_TEXT` / `OPENID_BUTTON_COLOR` are unset, the shim fetches them
 from the plugin's public config (`PLUGIN_CONFIG_PATH`, cached ~60s) so the mobile
@@ -76,15 +93,30 @@ button matches what you configured in the System Console for web/desktop.
 
 ## Ingress wiring
 
-Route the two paths to the shim; send everything else (REST, WebSocket, files,
-`/plugins/...`) straight to Mattermost.
+Route the two mobile paths to the shim and send everything else (REST, WebSocket, files, `/plugins/...`) straight to Mattermost.
+
+In case your IdP / OIDC provider runs under the same origin (at a subpath) as the Mattermost instance itself (see above), you will also need the additional routes marked as _optional_ in the examples below (see [#52](https://github.com/server-camp/mattermost-oidc-plugin/issues/52) for details).
 
 ### nginx
 
 ```nginx
 # two intercepted routes → shim
-location = /api/v4/config/client      { proxy_pass http://mobile-bridge:8066; }
+location = /api/v4/config/client {
+    proxy_pass http://mobile-bridge:8066;
+    proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header Host              $http_host;
+}
 location = /oauth/openid/mobile_login { proxy_pass http://mobile-bridge:8066; }
+
+# optional: only needed when the IdP is on the Mattermost origin (e.g. served under a subpath)
+location = /plugins/mattermost-oidc/oauth2/connect {
+    proxy_pass http://mobile-bridge:8066;
+    proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header Host              $http_host;
+}
+location = /oauth/start { proxy_pass http://mobile-bridge:8066; }
 
 # everything else → Mattermost (keep your existing config block, incl. websocket)
 location / {
@@ -102,8 +134,8 @@ location ~ /api/v[0-9]+/(users/)?websocket$ {
 }
 ```
 
-> The two `location =` (exact-match) blocks take priority over `location /`, so
-> only those requests hit the shim.
+> The exact-match `location =` blocks take priority over `location /`, so only
+> those requests hit the shim.
 
 ### Traefik (docker labels)
 
@@ -114,7 +146,8 @@ services:
     labels:
       - traefik.enable=true
       # specific routes → shim (higher priority than the catch-all)
-      - traefik.http.routers.mm-bridge.rule=Host(`chat.example.com`) && (Path(`/api/v4/config/client`) || Path(`/oauth/openid/mobile_login`))
+  # the last two paths are optional and only needed when the IdP is on the Mattermost origin (subpath)
+  - traefik.http.routers.mm-bridge.rule=Host(`chat.example.com`) && (Path(`/api/v4/config/client`) || Path(`/oauth/openid/mobile_login`) || Path(`/plugins/mattermost-oidc/oauth2/connect`) || Path(`/oauth/start`))
       - traefik.http.routers.mm-bridge.priority=100
       - traefik.http.routers.mm-bridge.service=mm-bridge
       - traefik.http.services.mm-bridge.loadbalancer.server.port=8066
@@ -134,25 +167,12 @@ services:
 
 ```caddy
 chat.example.com {
-    @bridge path /api/v4/config/client /oauth/openid/mobile_login
+    # the last two are optional and only needed when the IdP is on the Mattermost origin
+    @bridge path /api/v4/config/client /oauth/openid/mobile_login /plugins/mattermost-oidc/oauth2/connect /oauth/start
     reverse_proxy @bridge mobile-bridge:8066
     reverse_proxy mattermost:8065
 }
 ```
-
-## Test plan
-
-1. **Shim unit checks** (no app needed):
-   ```bash
-   # mobile UA → OpenId enabled
-   curl -s -A "Mattermost Mobile/2.42.0+1 (iOS; 17; iPhone)" https://chat.example.com/api/v4/config/client | grep -o '"EnableSignUpWithOpenId":"[^"]*"'
-   # web UA → unchanged (false)
-   curl -s -A "Mozilla/5.0 Mattermost/5.7 Electron" https://chat.example.com/api/v4/config/client | grep -o '"EnableSignUpWithOpenId":"[^"]*"'
-   # mobile_login → 302 into the plugin
-   curl -s -D - -o /dev/null "https://chat.example.com/oauth/openid/mobile_login?redirect_to=mmauth%3A%2F%2Fcallback" | grep -i location
-   ```
-2. **On a device**: open the app, add the server → an **OIDC** button should
-   appear. Tap it → IdP login → you should be returned to the app, logged in.
 
 ## Troubleshooting
 
