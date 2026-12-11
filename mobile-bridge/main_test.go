@@ -421,6 +421,69 @@ func TestDesktopConnectRewrite(t *testing.T) {
 	})
 }
 
+func TestPrefixedUpstream(t *testing.T) {
+	const (
+		prefix           = "/mm"
+		mattermostOrigin = "https://mattermost.localhost"
+	)
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case prefix + clientConfigPath:
+			_ = json.NewEncoder(w).Encode(map[string]any{"SiteURL": mattermostOrigin})
+		case prefix + cfgPath:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"enable":       true,
+				"button_text":  "SSO Login",
+				"button_color": "#123456",
+			})
+		case prefix + "/plugins/mattermost-oidc/oauth2/connect":
+			_, _ = io.WriteString(w, `{"authorize_url":"`+mattermostOrigin+`/authorize?x=1"}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer upstream.Close()
+
+	cfg := baseConfig()
+	cfg.upstream = upstream.URL + prefix
+
+	shim := httptest.NewServer(newHandler(cfg, &http.Client{Timeout: 5 * time.Second}, &buttonCache{ttl: time.Minute}))
+	defer shim.Close()
+
+	// The client-config rewrite must still match the public route, not the prefixed upstream path.
+	req, _ := http.NewRequest(http.MethodGet, shim.URL+clientConfigPath, nil)
+	req.Header.Set("User-Agent", mobileUA)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("client-config request failed: %v", err)
+	}
+	defer resp.Body.Close()
+	var configMap map[string]string
+	if err := json.NewDecoder(resp.Body).Decode(&configMap); err != nil {
+		t.Fatalf("decode client config: %v", err)
+	}
+	if configMap["EnableSignUpWithOpenId"] != "true" {
+		t.Errorf("EnableSignUpWithOpenId = %q, want true", configMap["EnableSignUpWithOpenId"])
+	}
+
+	// The desktop shunt must also match the public connect path.
+	connectResp, err := noRedirectClient().Get(shim.URL + cfg.pluginConnectPath + "?desktop_challenge=abc")
+	if err != nil {
+		t.Fatalf("connect request failed: %v", err)
+	}
+	defer connectResp.Body.Close()
+	var m map[string]any
+	if err := json.NewDecoder(connectResp.Body).Decode(&m); err != nil {
+		t.Fatalf("decode connect response: %v", err)
+	}
+	startURL, _ := m["authorize_url"].(string)
+	if !strings.HasPrefix(startURL, desktopStartPath+"?token=") {
+		t.Errorf("authorize_url = %q, want %s?token=…", startURL, desktopStartPath)
+	}
+}
+
 func TestHandleDesktopStart(t *testing.T) {
 	target := "https://idp.example/authorize?client_id=x"
 

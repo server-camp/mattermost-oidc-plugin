@@ -106,6 +106,10 @@ type desktopRedirectsStore struct {
 	entries map[string]desktopRedirect
 }
 
+// requestPathKey carries the public (inbound) route path from Rewrite to ModifyResponse.
+// SetURL may prepend UPSTREAM's path prefix to the outbound URL, so response handlers must not compare against resp.Request.URL.Path.
+type requestPathKey struct{}
+
 // desktopRedirects is the process-wide token registry mapping "start" token for desktop app logins back to the actual connect URLs.
 var desktopRedirects = newDesktopRedirects()
 
@@ -275,7 +279,9 @@ func newHandler(cfg config, client *http.Client, cache *buttonCache) http.Handle
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.SetURL(target)  // route to upstream (also sets the Host header)
 			pr.SetXForwarded() // add X-Forwarded-For/-Host/-Proto (Rewrite omits these)
-			if matchesMobileUA(pr.Out.Header.Get("User-Agent"), cfg.mobileUAMatch) || isDesktopConnect(pr.In.URL, cfg) {
+			// Keep the public route path, because SetURL may otherwise prepend UPSTREAM's path prefix if there is any
+			pr.Out = pr.Out.WithContext(context.WithValue(pr.Out.Context(), requestPathKey{}, pr.In.URL.Path))
+			if matchesMobileUA(pr.Out.Header.Get("User-Agent"), cfg.mobileUAMatch) || isDesktopConnect(pr.In.URL.Path, pr.In.URL.Query(), cfg) {
 				pr.Out.Header.Set("Accept-Encoding", "identity")
 			}
 		},
@@ -324,7 +330,7 @@ func main() {
 // at "OIDC authentication is not enabled".
 func rewriteClientConfig(cfg config, client *http.Client, cache *buttonCache, resp *http.Response) error {
 	// The proxy also serves the connect route; don't touch its responses here.
-	if resp.Request.URL.Path != clientConfigPath {
+	if getRequestPath(resp.Request) != clientConfigPath {
 		return nil
 	}
 	ua := resp.Request.Header.Get("User-Agent")
@@ -404,9 +410,20 @@ func resetBody(resp *http.Response, body []byte) {
 	resp.Header.Del("Content-Encoding")
 }
 
-// isDesktopConnect reports whether the URL belongs to the plugin connect call made by the webapp's desktop flow (identified by its desktop_challenge parameter).
-func isDesktopConnect(u *url.URL, cfg config) bool {
-	return u != nil && cfg.pluginConnectPath != "" && u.Path == cfg.pluginConnectPath && u.Query().Get("desktop_challenge") != ""
+// getRequestPath returns the public path of a proxied request.
+func getRequestPath(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
+	if p, ok := r.Context().Value(requestPathKey{}).(string); ok {
+		return p
+	}
+	return r.URL.Path
+}
+
+// isDesktopConnect reports whether path and query belong to the plugin connect call made by the webapp's desktop flow (identified by its desktop_challenge parameter).
+func isDesktopConnect(path string, query url.Values, cfg config) bool {
+	return cfg.pluginConnectPath != "" && path == cfg.pluginConnectPath && query.Get("desktop_challenge") != ""
 }
 
 // rewriteDesktopConnect implements the shunt for the desktop connect response:
@@ -416,7 +433,7 @@ func isDesktopConnect(u *url.URL, cfg config) bool {
 // A cross-origin authorize URL is left untouched so those desktop logins keep working directly, without the bridge's single-use token registry.
 // Every other response — non-200, non-JSON, missing/relative authorize_url, or a request without desktop_challenge — passes through untouched.
 func rewriteDesktopConnect(cfg config, client *http.Client, resp *http.Response) error {
-	if !isDesktopConnect(resp.Request.URL, cfg) || resp.StatusCode != http.StatusOK {
+	if !isDesktopConnect(getRequestPath(resp.Request), resp.Request.URL.Query(), cfg) || resp.StatusCode != http.StatusOK {
 		return nil
 	}
 

@@ -74,13 +74,17 @@ docker run -p 8066:8066 -e UPSTREAM=http://mattermost:8065 -e OPENID_BUTTON_TEXT
 | Var                   | Default                                   | Purpose                                                                         |
 |-----------------------|-------------------------------------------|---------------------------------------------------------------------------------|
 | `LISTEN`              | `:8066`                                   | Listen address                                                                  |
-| `UPSTREAM`            | `http://127.0.0.1:8065`                   | Internal Mattermost URL                                                         |
+| `UPSTREAM`            | `http://127.0.0.1:8065`                   | Internal Mattermost URL (may include a path prefix)                             |
 | `PLUGIN_CONNECT_PATH` | `/plugins/mattermost-oidc/oauth2/connect` | Plugin connect endpoint                                                         |
 | `PLUGIN_CONFIG_PATH`  | `/plugins/mattermost-oidc/api/v1/config`  | Plugin public-config endpoint (for auto button text/color)                      |
 | `MOBILE_UA_MATCH`     | `Mattermost Mobile/`                      | UA substring that marks the native app                                          |
 | `OPENID_BUTTON_TEXT`  | *(empty → auto)*                          | Button label. Empty = pulled from the plugin config; set to force a fixed value |
 | `OPENID_BUTTON_COLOR` | *(empty → auto)*                          | Button color. Empty = pulled from the plugin config                             |
 | `DEBUG`               | *(empty)*                                 | Set to `1` for verbose logs (UA matching and desktop-shunt decisions)            |
+
+Route matching uses the **public** paths (`/api/v4/config/client`, `/plugins/.../connect`);
+an `UPSTREAM` path prefix (e.g. `http://mattermost:8065/mm`) is preserved for the backend request
+and does not affect the route checks.
 
 When `OPENID_BUTTON_TEXT` / `OPENID_BUTTON_COLOR` are unset, the shim fetches them
 from the plugin's public config (`PLUGIN_CONFIG_PATH`, cached ~60s) so the mobile
