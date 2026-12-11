@@ -25,11 +25,12 @@
 //  4. GET /oauth/start
 //     Same-origin IdP workaround for the desktop app (#52): an authorize URL
 //     sharing the Mattermost origin would be opened in-app by Electron, not in
-//     the system browser. The shim rewrites the desktop connect response to a
-//     relative /oauth/start?token=… URL (an Electron-external path) bound in
-//     memory to the original URL, and 302s the browser to the real authorize
-//     URL on the next hop. Both routes only see traffic if the operator routes
-//     them to the shim.
+//     the system browser. Only such a same-origin authorize URL is rewritten to
+//     a relative /oauth/start?token=… URL (an Electron-external path) bound in
+//     memory to the original URL, which is 302'd on the next hop. Cross-origin
+//     authorize URLs pass through untouched, so those desktop logins keep their
+//     direct flow and do not depend on this shim's token registry. Both routes
+//     only see traffic if the operator routes them to the shim.
 //
 // IMPORTANT: this deliberately spoofs the EnableSignUpWithOpenId flag that the
 // Enterprise license normally gates. That is a licensing decision the operator
@@ -55,6 +56,17 @@ import (
 	"time"
 )
 
+const (
+	// clientConfigPath is the Mattermost client-config route this shim proxies.
+	clientConfigPath = "/api/v4/config/client"
+
+	// desktopStartPath must stay under Electron's nonTeamUrlPaths allowlist
+	// ("oauth", …), since that is what makes the desktop app open the URL in the system browser (see issue #52).
+	desktopStartPath   = "/oauth/start"
+	desktopRedirectTTL = 10 * time.Minute // mirrors the plugin's state expiry
+	desktopRedirectMax = 4096
+)
+
 type config struct {
 	listen            string
 	upstream          string
@@ -65,16 +77,6 @@ type config struct {
 	openIDButtonColor string
 	debug             bool
 }
-
-// clientConfigPath is the Mattermost client-config route this shim proxies.
-const clientConfigPath = "/api/v4/config/client"
-
-const (
-	// Must stay under Electron's nonTeamUrlPaths allowlist ("oauth", …), since that is what makes the desktop app open the URL in the system browser (see issue #52).
-	desktopStartPath   = "/oauth/start"
-	desktopRedirectTTL = 10 * time.Minute // mirrors the plugin's state expiry
-	desktopRedirectMax = 4096
-)
 
 // pluginPublicConfig mirrors the plugin's GET /api/v1/config response.
 type pluginPublicConfig struct {
@@ -106,13 +108,6 @@ type desktopRedirectsStore struct {
 
 // desktopRedirects is the process-wide token registry mapping "start" token for desktop app logins back to the actual connect URLs.
 var desktopRedirects = newDesktopRedirects()
-
-func envOr(key, def string) string {
-	if v := os.Getenv(key); v != "" {
-		return v
-	}
-	return def
-}
 
 func loadConfig() config {
 	return config{
@@ -162,8 +157,6 @@ func (c *buttonCache) get(cfg config, client *http.Client) (pluginPublicConfig, 
 
 func fetchPluginConfig(cfg config, client *http.Client) (pluginPublicConfig, error) {
 	var pc pluginPublicConfig
-	// Short, dedicated timeout: this is a best-effort enrichment, never let it
-	// stall a config response (the shared client timeout is much longer).
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, cfg.upstream+cfg.pluginConfigPath, nil)
@@ -188,9 +181,37 @@ func fetchPluginConfig(cfg config, client *http.Client) (pluginPublicConfig, err
 	return pc, nil
 }
 
-// matchesMobileUA reports whether the User-Agent identifies the native app.
-func matchesMobileUA(ua, match string) bool {
-	return match != "" && strings.Contains(ua, match)
+// fetchSiteURL asks Mattermost for its public client config and returns SiteURL.
+// It is the authoritative public origin the webapp uses, so the shim can tell a same-origin IdP authorize URL from a cross-origin one.
+// Best effort: when the lookup fails, the caller falls back to "always-shunt" behavior.
+func fetchSiteURL(cfg config, client *http.Client) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, cfg.upstream+clientConfigPath, nil)
+	if err != nil {
+		return "", err
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("client config status %d", resp.StatusCode)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return "", err
+	}
+	var m map[string]any
+	if err := json.Unmarshal(body, &m); err != nil {
+		return "", err
+	}
+	siteURL, _ := m["SiteURL"].(string)
+	if siteURL == "" {
+		return "", fmt.Errorf("client config has no SiteURL")
+	}
+	return siteURL, nil
 }
 
 // add stores target and returns its token ("" for a non-http(s) target).
@@ -259,7 +280,7 @@ func newHandler(cfg config, client *http.Client, cache *buttonCache) http.Handle
 			}
 		},
 		ModifyResponse: func(resp *http.Response) error {
-			if err := rewriteDesktopConnect(cfg, resp); err != nil {
+			if err := rewriteDesktopConnect(cfg, client, resp); err != nil {
 				return err
 			}
 			return rewriteClientConfig(cfg, client, cache, resp)
@@ -389,11 +410,12 @@ func isDesktopConnect(u *url.URL, cfg config) bool {
 }
 
 // rewriteDesktopConnect implements the shunt for the desktop connect response:
-// when the plugin's JSON carries an absolute http(s) authorize_url, register it under a fresh token
-// and hand back the relative /oauth/start URL plus an authorize_url_external flag
+// when the plugin's JSON carries an absolute http(s) authorize_url **on the Mattermost origin**,
+// register it under a fresh token and hand back the relative /oauth/start URL plus an authorize_url_external flag
 // (the webapp's contract field for "this same-origin URL is a system-browser hop, not the broken in-app case").
+// A cross-origin authorize URL is left untouched so those desktop logins keep working directly, without the bridge's single-use token registry.
 // Every other response — non-200, non-JSON, missing/relative authorize_url, or a request without desktop_challenge — passes through untouched.
-func rewriteDesktopConnect(cfg config, resp *http.Response) error {
+func rewriteDesktopConnect(cfg config, client *http.Client, resp *http.Response) error {
 	if !isDesktopConnect(resp.Request.URL, cfg) || resp.StatusCode != http.StatusOK {
 		return nil
 	}
@@ -414,6 +436,21 @@ func rewriteDesktopConnect(cfg config, resp *http.Response) error {
 	}
 
 	authorizeURL, _ := m["authorize_url"].(string)
+
+	// Only shunt same-origin IdP authorize URLs. Mattermost's client config carries the public SiteURL.
+	// If that lookup fails, fall back to "always-shunt" behavior so deployments without it don't regress.
+	siteURL, siteErr := fetchSiteURL(cfg, client)
+	if siteErr == nil && !isSameOrigin(authorizeURL, siteURL) {
+		if cfg.debug {
+			log.Printf("desktop connect: authorize_url %q is not on Mattermost origin %q, passing through", authorizeURL, siteURL)
+		}
+		resetBody(resp, body)
+		return nil
+	}
+	if siteErr != nil && cfg.debug {
+		log.Printf("desktop connect: client-config SiteURL unavailable (%v), shunting", siteErr)
+	}
+
 	token := desktopRedirects.add(authorizeURL) // "" unless absolute http(s)
 	if token == "" {
 		if cfg.debug {

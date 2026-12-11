@@ -45,8 +45,10 @@ If your OIDC provider lives **on the Mattermost origin** (e.g. `https://mm.examp
 
 To opt in, additionally route these two paths to the shim (they are marked *optional* in the [Ingress wiring](#ingress-wiring) examples below):
 
-- `GET /plugins/mattermost-oidc/oauth2/connect` — only requests carrying a `desktop_challenge` (the desktop flow) are rewritten. Web and mobile connect requests pass through untouched.
+- `GET /plugins/mattermost-oidc/oauth2/connect` — only a `desktop_challenge` response **whose authorize URL is on the Mattermost origin** is rewritten. Web and mobile connect requests, and desktop logins against a cross-origin IdP, pass through untouched.
 - `GET /oauth/start` — unrolls the token (unknown/expired token → 410).
+
+The shim takes the Mattermost origin from the public client config (`SiteURL`). If that lookup fails, it keeps the previous always-shunt behavior. Cross-origin desktop logins pass through untouched.
 
 ## Requirements
 
@@ -78,7 +80,7 @@ docker run -p 8066:8066 -e UPSTREAM=http://mattermost:8065 -e OPENID_BUTTON_TEXT
 | `MOBILE_UA_MATCH`     | `Mattermost Mobile/`                      | UA substring that marks the native app                                          |
 | `OPENID_BUTTON_TEXT`  | *(empty → auto)*                          | Button label. Empty = pulled from the plugin config; set to force a fixed value |
 | `OPENID_BUTTON_COLOR` | *(empty → auto)*                          | Button color. Empty = pulled from the plugin config                             |
-| `DEBUG`               | *(empty)*                                 | Set to `1` to log observed User-Agents                                          |
+| `DEBUG`               | *(empty)*                                 | Set to `1` for verbose logs (UA matching and desktop-shunt decisions)            |
 
 When `OPENID_BUTTON_TEXT` / `OPENID_BUTTON_COLOR` are unset, the shim fetches them
 from the plugin's public config (`PLUGIN_CONFIG_PATH`, cached ~60s) so the mobile
