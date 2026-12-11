@@ -2,10 +2,10 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 
-import {AUTO_LINK_SOURCES, parseSources, savedAutoLinkMode, toggleSource} from '../src/auto_link_sources.js';
+import {AUTO_LINK_SOURCES, parseSources, savedAutoLinkMode, toggleSource} from '../src/auto_link.js';
 
 test('sources match the server list in value and order', () => {
-    const goSource = readFileSync(new URL('../../server/autolink.go', import.meta.url), 'utf8');
+    const goSource = readFileSync(new URL('../../server/configuration.go', import.meta.url), 'utf8');
     const block = goSource.slice(goSource.indexOf('var autoLinkSources'), goSource.indexOf('}', goSource.indexOf('var autoLinkSources')));
     const constants = {
         'model.UserAuthServiceGitlab': 'gitlab',
@@ -17,7 +17,7 @@ test('sources match the server list in value and order', () => {
         'model.UserAuthServiceMagicLink': 'magic_link',
         AuthService: 'oidc',
     };
-    const serverValues = [...block.matchAll(/^\s*([\w.]+),$/gm)].map((m) => constants[m[1]]);
+    const serverValues = [...block.matchAll(/^\s*([\w.]+),(?:\s*\/\/.*)?$/gm)].map((m) => constants[m[1]]);
     assert.deepEqual(AUTO_LINK_SOURCES.map((s) => s.value), serverValues);
 });
 

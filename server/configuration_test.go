@@ -3,6 +3,9 @@ package main
 import (
 	"os"
 	"testing"
+
+	"github.com/mattermost/mattermost/server/public/model"
+	"github.com/stretchr/testify/require"
 )
 
 func TestConfigurationIsValid(t *testing.T) {
@@ -285,4 +288,101 @@ func TestClientSecretEnvironment(t *testing.T) {
 	if err := cfg.IsValid(); err != nil {
 		t.Fatalf("disabled plugin rejected missing secret: %v", err)
 	}
+}
+
+func TestGetAutoLinkMode(t *testing.T) {
+	tests := []struct {
+		name   string
+		config Configuration
+		want   string
+	}{
+		{"fresh install", Configuration{}, AutoLinkModeOff},
+		{"legacy enabled maps to local, not migrate", Configuration{AutoLinkByEmail: true}, AutoLinkModeLocal},
+		{"legacy disabled", Configuration{AutoLinkByEmail: false}, AutoLinkModeOff},
+		{"mode wins over legacy", Configuration{AutoLinkMode: AutoLinkModeOff, AutoLinkByEmail: true}, AutoLinkModeOff},
+		{"local", Configuration{AutoLinkMode: AutoLinkModeLocal}, AutoLinkModeLocal},
+		{"migrate", Configuration{AutoLinkMode: AutoLinkModeMigrate}, AutoLinkModeMigrate},
+		{"case and space tolerant", Configuration{AutoLinkMode: " Migrate "}, AutoLinkModeMigrate},
+		{"unknown fails closed", Configuration{AutoLinkMode: "always", AutoLinkByEmail: true}, AutoLinkModeOff},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			require.Equal(t, tt.want, tt.config.GetAutoLinkMode())
+		})
+	}
+}
+
+func TestGetAutoLinkMigrateFrom(t *testing.T) {
+	tests := []struct {
+		value string
+		want  []string
+	}{
+		{"", nil},
+		{"gitlab", []string{"gitlab"}},
+		{" SAML , gitlab,,gitlab ", []string{"gitlab", "saml"}},
+		{"oidc,ldap,unknown", []string{"ldap", "oidc"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.value, func(t *testing.T) {
+			c := Configuration{AutoLinkMigrateFrom: tt.value}
+			require.Equal(t, tt.want, c.GetAutoLinkMigrateFrom())
+		})
+	}
+}
+
+func TestCanAutoLink(t *testing.T) {
+	services := []string{"", model.UserAuthServiceEmail, "gitlab", "saml", "ldap", "openid", AuthService}
+	tests := []struct {
+		name    string
+		config  Configuration
+		allowed []string
+	}{
+		{"off", Configuration{AutoLinkMode: AutoLinkModeOff, AutoLinkMigrateFrom: "gitlab"}, nil},
+		{"local", Configuration{AutoLinkMode: AutoLinkModeLocal, AutoLinkMigrateFrom: "gitlab"}, []string{"", model.UserAuthServiceEmail}},
+		{"legacy", Configuration{AutoLinkByEmail: true}, []string{"", model.UserAuthServiceEmail}},
+		{"migrate without sources", Configuration{AutoLinkMode: AutoLinkModeMigrate}, []string{"", model.UserAuthServiceEmail}},
+		{"migrate from gitlab", Configuration{AutoLinkMode: AutoLinkModeMigrate, AutoLinkMigrateFrom: "gitlab"}, []string{"", model.UserAuthServiceEmail, "gitlab"}},
+		{"migrate from saml and ldap", Configuration{AutoLinkMode: AutoLinkModeMigrate, AutoLinkMigrateFrom: "saml,ldap"}, []string{"", model.UserAuthServiceEmail, "saml", "ldap"}},
+		{"migrate from oidc (identity provider switch)", Configuration{AutoLinkMode: AutoLinkModeMigrate, AutoLinkMigrateFrom: "oidc"}, []string{"", model.UserAuthServiceEmail, AuthService}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			for _, service := range services {
+				want := false
+				for _, a := range tt.allowed {
+					want = want || a == service
+				}
+				require.Equal(t, want, tt.config.CanAutoLink(&model.User{AuthService: service}), "auth service %q", service)
+			}
+		})
+	}
+
+	t.Run("never bots or remote accounts", func(t *testing.T) {
+		c := Configuration{AutoLinkMode: AutoLinkModeMigrate, AutoLinkMigrateFrom: "gitlab"}
+		require.False(t, c.CanAutoLink(&model.User{IsBot: true}))
+		require.False(t, c.CanAutoLink(&model.User{RemoteId: model.NewPointer("remote-1")}))
+		require.False(t, c.CanAutoLink(&model.User{AuthService: "gitlab", RemoteId: model.NewPointer("remote-1")}))
+	})
+}
+
+func TestAutoLinkWarnings(t *testing.T) {
+	require.Empty(t, (&Configuration{}).autoLinkWarnings())
+	require.Empty(t, (&Configuration{AutoLinkMode: AutoLinkModeLocal, AutoLinkMigrateFrom: "gitlab"}).autoLinkWarnings())
+
+	warnings := (&Configuration{AutoLinkMode: "always"}).autoLinkWarnings()
+	require.Len(t, warnings, 1)
+	require.Contains(t, warnings[0], "unknown auto-link mode")
+
+	warnings = (&Configuration{AutoLinkMode: AutoLinkModeMigrate}).autoLinkWarnings()
+	require.Len(t, warnings, 1)
+	require.Contains(t, warnings[0], "no login method is selected")
+
+	warnings = (&Configuration{AutoLinkMode: AutoLinkModeMigrate, AutoLinkMigrateFrom: "gitlab,bogus"}).autoLinkWarnings()
+	require.Len(t, warnings, 2)
+	require.Contains(t, warnings[0], `"bogus"`)
+	require.Contains(t, warnings[1], "migration is active for gitlab")
+
+	warnings = (&Configuration{AutoLinkMode: AutoLinkModeMigrate, AutoLinkMigrateFrom: "oidc"}).autoLinkWarnings()
+	require.Len(t, warnings, 2)
+	require.Contains(t, warnings[1], "includes OIDC accounts")
 }

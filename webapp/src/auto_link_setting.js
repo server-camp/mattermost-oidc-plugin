@@ -1,6 +1,6 @@
 import React from 'react';
 
-import {AUTO_LINK_SOURCES, parseSources, savedAutoLinkMode, toggleSource} from './auto_link_sources';
+import {AUTO_LINK_SOURCES, parseSources, savedAutoLinkMode, toggleSource} from './auto_link';
 
 const styles = {
     list: {display: 'grid', gap: '8px', marginTop: '4px'},

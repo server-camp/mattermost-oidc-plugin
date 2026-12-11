@@ -1,4 +1,4 @@
-// Login methods an account can be migrated from by auto-linking, mirroring autoLinkSources in server/autolink.go (same values, same order).
+// Login methods an account can be migrated from by auto-linking, mirroring autoLinkSources in server/configuration.go (same values, same order).
 // The setting stores the selected values as a comma-separated string.
 export const AUTO_LINK_SOURCES = [
     {value: 'gitlab', label: 'GitLab', hint: 'Mattermost\'s built-in GitLab single sign-on.'},
@@ -15,7 +15,6 @@ export const AUTO_LINK_SOURCES = [
         warning: true,
     },
 ];
-
 const KNOWN = new Set(AUTO_LINK_SOURCES.map((s) => s.value));
 
 // parseSources returns the known values of a stored setting, deduplicated and in display order.

@@ -1359,3 +1359,161 @@ func TestGetOrCreateUserAutoLink(t *testing.T) {
 		api.AssertNotCalled(t, "KVSet", mock.Anything, mock.Anything)
 	})
 }
+
+// TestGetOrCreateUserAutoLinkModes covers which existing accounts a first login
+// with an unknown subject may take over in each auto-link mode (#48, #51).
+func TestGetOrCreateUserAutoLinkModes(t *testing.T) {
+	const (
+		subject = "idp-subject-1"
+		userID  = "user-alice"
+		email   = "alice@example.com"
+	)
+	kvKey := KVOIDCUserPrefix + subject
+	info := &OIDCUserInfo{Subject: subject, Email: email, Username: "alice"}
+
+	newEnv := func(config Configuration, stored *model.User) (*Plugin, *plugintest.API) {
+		api := &plugintest.API{}
+		p := &Plugin{}
+		p.SetAPI(quietAPI{api})
+		p.setConfiguration(&config)
+		api.On("KVGet", kvKey).Return(nil, nil)
+		api.On("GetUserByEmail", email).Return(func(string) *model.User {
+			u := *stored
+			return &u
+		}, nil)
+		return p, api
+	}
+	expectLink := func(api *plugintest.API) {
+		api.On("UpdateUserAuth", userID, mock.MatchedBy(func(auth *model.UserAuth) bool {
+			return auth != nil && auth.AuthService == AuthService && auth.AuthData != nil && *auth.AuthData == subject
+		})).Return(&model.UserAuth{AuthService: AuthService, AuthData: model.NewPointer(subject)}, nil)
+		api.On("KVSet", kvKey, []byte(userID)).Return(nil)
+	}
+	migrate := func(from string) Configuration {
+		return Configuration{Enable: true, AutoLinkMode: AutoLinkModeMigrate, AutoLinkMigrateFrom: from}
+	}
+
+	t.Run("migrates selected login method", func(t *testing.T) {
+		stored := &model.User{Id: userID, Email: email, Username: "alice", AuthService: "gitlab", AuthData: model.NewPointer("42")}
+		p, api := newEnv(migrate("gitlab"), stored)
+		expectLink(api)
+
+		user, err := p.getOrCreateUser(info, p.getConfiguration())
+		require.NoError(t, err)
+		require.Equal(t, userID, user.Id)
+		require.Equal(t, AuthService, user.AuthService)
+		api.AssertExpectations(t)
+		api.AssertNotCalled(t, "KVDelete", mock.Anything)
+	})
+
+	t.Run("still links local accounts while migrating", func(t *testing.T) {
+		stored := &model.User{Id: userID, Email: email, Username: "alice", AuthService: model.UserAuthServiceEmail}
+		p, api := newEnv(migrate("gitlab"), stored)
+		expectLink(api)
+
+		_, err := p.getOrCreateUser(info, p.getConfiguration())
+		require.NoError(t, err)
+		api.AssertExpectations(t)
+	})
+
+	refused := []struct {
+		name   string
+		config Configuration
+		stored *model.User
+	}{
+		{"login method not selected", migrate("saml"), &model.User{AuthService: "gitlab", AuthData: model.NewPointer("42")}},
+		{"other OIDC subject without explicit opt-in", migrate("gitlab,saml,ldap,openid,google,office365,magic_link"), &model.User{AuthService: AuthService, AuthData: model.NewPointer("other-subject")}},
+		{"local mode refuses gitlab", Configuration{Enable: true, AutoLinkMode: AutoLinkModeLocal, AutoLinkMigrateFrom: "gitlab"}, &model.User{AuthService: "gitlab", AuthData: model.NewPointer("42")}},
+	}
+	for _, tt := range refused {
+		t.Run("refuses: "+tt.name, func(t *testing.T) {
+			stored := *tt.stored
+			stored.Id, stored.Email, stored.Username = userID, email, "alice"
+			p, api := newEnv(tt.config, &stored)
+
+			user, err := p.getOrCreateUser(info, p.getConfiguration())
+			require.Error(t, err)
+			require.Nil(t, user)
+			require.Contains(t, err.Error(), "already linked to another login")
+			api.AssertNotCalled(t, "UpdateUserAuth", mock.Anything, mock.Anything)
+			api.AssertNotCalled(t, "KVSet", mock.Anything, mock.Anything)
+		})
+	}
+
+	t.Run("identity provider switch re-links and drops the old subject", func(t *testing.T) {
+		stored := &model.User{Id: userID, Email: email, Username: "alice", AuthService: AuthService, AuthData: model.NewPointer("old-subject")}
+		p, api := newEnv(migrate("oidc"), stored)
+		expectLink(api)
+		api.On("KVDelete", KVOIDCUserPrefix+"old-subject").Return(nil)
+
+		_, err := p.getOrCreateUser(info, p.getConfiguration())
+		require.NoError(t, err)
+		api.AssertExpectations(t)
+	})
+
+	t.Run("off refuses local accounts", func(t *testing.T) {
+		stored := &model.User{Id: userID, Email: email, Username: "alice", AuthService: model.UserAuthServiceEmail}
+		p, api := newEnv(Configuration{Enable: true, AutoLinkMode: AutoLinkModeOff}, stored)
+
+		_, err := p.getOrCreateUser(info, p.getConfiguration())
+		require.ErrorContains(t, err, "auto-linking is disabled")
+		api.AssertNotCalled(t, "UpdateUserAuth", mock.Anything, mock.Anything)
+	})
+
+	t.Run("refuses bot accounts", func(t *testing.T) {
+		stored := &model.User{Id: userID, Email: email, Username: "alice", IsBot: true}
+		p, api := newEnv(migrate("gitlab"), stored)
+
+		_, err := p.getOrCreateUser(info, p.getConfiguration())
+		require.ErrorContains(t, err, "already linked to another login")
+		api.AssertNotCalled(t, "UpdateUserAuth", mock.Anything, mock.Anything)
+	})
+
+	t.Run("repairs mapping of this subject even when auto-linking is off", func(t *testing.T) {
+		// REVIEW F-2: the subject is authoritative, so a lost KV mapping must not lock the user out.
+		stored := &model.User{Id: userID, Email: email, Username: "alice", AuthService: AuthService, AuthData: model.NewPointer(subject)}
+		p, api := newEnv(Configuration{Enable: true, AutoLinkMode: AutoLinkModeOff}, stored)
+		api.On("KVSet", kvKey, []byte(userID)).Return(nil)
+
+		user, err := p.getOrCreateUser(info, p.getConfiguration())
+		require.NoError(t, err)
+		require.Equal(t, userID, user.Id)
+		api.AssertNotCalled(t, "UpdateUserAuth", mock.Anything, mock.Anything)
+		api.AssertExpectations(t)
+	})
+}
+
+// TestGetOrCreateUserStaleMapping covers a KV mapping whose account no longer
+// belongs to the subject: it must not grant access any more.
+func TestGetOrCreateUserStaleMapping(t *testing.T) {
+	const (
+		subject = "old-subject"
+		userID  = "user-alice"
+		email   = "alice@example.com"
+	)
+	kvKey := KVOIDCUserPrefix + subject
+	info := &OIDCUserInfo{Subject: subject, Email: email, Username: "alice"}
+
+	for name, moved := range map[string]*model.User{
+		"re-linked to another subject":     {Id: userID, Email: email, AuthService: AuthService, AuthData: model.NewPointer("new-subject")},
+		"moved to another login method":    {Id: userID, Email: email, AuthService: "ldap", AuthData: model.NewPointer("uid=alice")},
+		"moved back to email and password": {Id: userID, Email: email, AuthService: model.UserAuthServiceEmail},
+	} {
+		t.Run(name, func(t *testing.T) {
+			api := &plugintest.API{}
+			p := &Plugin{}
+			p.SetAPI(quietAPI{api})
+			p.setConfiguration(&Configuration{Enable: true, AutoLinkMode: AutoLinkModeOff})
+			api.On("KVGet", kvKey).Return([]byte(userID), nil)
+			api.On("GetUser", userID).Return(moved, nil)
+			api.On("KVDelete", kvKey).Return(nil)
+			api.On("GetUserByEmail", email).Return(moved, nil)
+
+			user, err := p.getOrCreateUser(info, p.getConfiguration())
+			require.ErrorContains(t, err, "auto-linking is disabled")
+			require.Nil(t, user)
+			api.AssertExpectations(t)
+			api.AssertNotCalled(t, "UpdateUserAuth", mock.Anything, mock.Anything)
+		})
+	}
+}

@@ -2,8 +2,6 @@ package main
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"fmt"
 	"net/http"
 	"runtime/debug"
@@ -311,15 +309,6 @@ func (p *Plugin) getEncryptionKey() string {
 	return p.encryptionKey
 }
 
-// generateRandomKey generates a random hex-encoded key of the given byte length.
-func generateRandomKey(length int) (string, error) {
-	b := make([]byte, length)
-	if _, err := rand.Read(b); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(b), nil
-}
-
 // getSiteURL returns the configured SiteURL or an empty string.
 func (p *Plugin) getSiteURL() string {
 	siteURL := p.API.GetConfig().ServiceSettings.SiteURL
@@ -348,4 +337,44 @@ func (p *Plugin) getOIDCProvider() *oidc.Provider {
 	p.configurationLock.RLock()
 	defer p.configurationLock.RUnlock()
 	return p.oidcProvider
+}
+
+// migrateLegacyAutoLinkConfig stores the AutoLinkMode that the AutoLinkByEmail setting of older versions (<= v0.8.1) maps to.
+// The mode is derived from the stored settings rather than the loaded configuration (empty when loading failed).
+// The legacy setting is kept, so a downgrade to a version without AutoLinkMode keeps its behavior.
+// A failure only affects the System Console: GetAutoLinkMode derives the same mode from the legacy setting.
+func (p *Plugin) migrateLegacyAutoLinkConfig() {
+	stored := p.API.GetPluginConfig()
+	if stored == nil {
+		return
+	}
+
+	modeKey, hasMode := findConfigKey(stored, "AutoLinkMode")
+	if mode, _ := stored[modeKey].(string); strings.TrimSpace(mode) != "" {
+		return
+	}
+	if !hasMode {
+		modeKey = "autolinkmode" // the casing the System Console uses for plugin settings
+	}
+
+	mode := AutoLinkModeOff
+	if legacyKey, ok := findConfigKey(stored, "AutoLinkByEmail"); ok {
+		switch v := stored[legacyKey].(type) {
+		case bool:
+			if v {
+				mode = AutoLinkModeLocal
+			}
+		case string:
+			if strings.EqualFold(strings.TrimSpace(v), "true") {
+				mode = AutoLinkModeLocal
+			}
+		}
+	}
+
+	stored[modeKey] = mode
+	if err := p.API.SavePluginConfig(stored); err != nil {
+		p.API.LogWarn("Failed to store the auto-link mode", "error", err.Error())
+		return
+	}
+	p.API.LogInfo("Stored the auto-link mode derived from the previous setting", "auto_link_mode", mode)
 }
