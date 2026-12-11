@@ -1,5 +1,6 @@
 import React, {useEffect, useState} from 'react';
 
+import {createAutoLinkMigrateFromSetting} from './auto_link_setting';
 import {coreSignInAvailable} from './core_login_state';
 import {checkDesktopLogin, hasPendingDesktopLogin, isDesktopApp, startDesktopLogin} from './desktop_login';
 
@@ -140,6 +141,9 @@ class PluginClass {
 
     initialize(registry, store) {
         this.store = store;
+        if (typeof registry.registerAdminConsoleCustomSetting === 'function') {
+            registry.registerAdminConsoleCustomSetting('AutoLinkMigrateFrom', createAutoLinkMigrateFromSetting(PLUGIN_ID), {showTitle: true});
+        }
         this.injectLoginButton();
     }
 

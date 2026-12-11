@@ -134,11 +134,22 @@
                 "default": true
             },
             {
-                "key": "AutoLinkByEmail",
+                "key": "AutoLinkMode",
                 "display_name": "Auto-Link Existing Accounts by Email",
-                "type": "bool",
-                "help_text": "When enabled, existing local email/password accounts are linked to OIDC on first login if the email matches. Accounts that already log in through another method (LDAP, SAML, other OAuth provider, or different OIDC subject) are never re-linked (login is refused for such). Warning: linking trusts the email claim, so it requires an identity provider that enforces unique email addresses that users cannot change themselves.",
-                "default": false
+                "type": "dropdown",
+                "help_text": "Whether a first OIDC login may take over an existing account with the same email address. **Off:** never; the login is refused. **Local accounts only:** email/password accounts are moved to OIDC, accounts using another login method are refused. **Migration:** additionally moves accounts of the login methods selected below, e.g. when migrating from GitLab or SAML. Linking trusts the email claim, so it requires an identity provider that enforces unique email addresses that users cannot change themselves. An account that is already linked to an OIDC subject is never taken over by another subject unless *OIDC* is selected below.",
+                "options": [
+                    {"display_name": "Off", "value": "off"},
+                    {"display_name": "Local accounts only", "value": "local"},
+                    {"display_name": "Migration (local accounts and selected login methods)", "value": "migrate"}
+                ]
+            },
+            {
+                "key": "AutoLinkMigrateFrom",
+                "display_name": "Migrate Accounts From",
+                "type": "custom",
+                "help_text": "Login methods whose accounts are moved to OIDC on their first OIDC login with a matching email address. Only used when auto-linking is set to Migration. Switch back to Local accounts only once the migration is done.",
+                "default": ""
             },
             {
                 "key": "AutoUpdateUsername",
