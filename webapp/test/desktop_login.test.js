@@ -7,12 +7,20 @@ import {challengeOf, checkDesktopLogin, hasPendingDesktopLogin, isDesktopApp, sa
 const BASE = '/plugins/mattermost-oidc/oauth2';
 const IDP_URL = 'https://idp.example/authorize?state=s';
 
-function makeEnv({search = '', fetchResult = {ok: true, body: {authorize_url: IDP_URL}}} = {}) {
+function makeStorage() {
     const store = new Map();
+    return {
+        getItem: (k) => (store.has(k) ? store.get(k) : null),
+        setItem: (k, v) => store.set(k, v),
+        removeItem: (k) => store.delete(k),
+    };
+}
+
+function makeEnv({search = '', fetchResult = {ok: true, body: {authorize_url: IDP_URL}}, storage = makeStorage()} = {}) {
     const env = {
         calls: {fetch: [], open: [], assign: [], replaced: []},
         crypto: webcrypto,
-        sessionStorage: {getItem: (k) => (store.has(k) ? store.get(k) : null), setItem: (k, v) => store.set(k, v), removeItem: (k) => store.delete(k)},
+        localStorage: storage,
         location: {origin: 'https://mm.example', pathname: '/login', hash: '', search, assign: (u) => env.calls.assign.push(u)},
         history: {replaceState: (...args) => env.calls.replaced.push(args[2])},
         open: (url) => env.calls.open.push(url),
@@ -24,7 +32,14 @@ function makeEnv({search = '', fetchResult = {ok: true, body: {authorize_url: ID
     return env;
 }
 
-const verifierOf = (env) => env.sessionStorage.getItem('mattermost_oidc_desktop_verifier');
+const setVerifier = (env, verifier, expiresAt = Date.now() + 60_000) => {
+    env.localStorage.setItem('mattermost_oidc_desktop_verifier', JSON.stringify({verifier, expiresAt}));
+};
+
+const verifierOf = (env) => {
+    const raw = env.localStorage.getItem('mattermost_oidc_desktop_verifier');
+    return raw ? JSON.parse(raw).verifier : null;
+};
 
 test('challenge is base64url(SHA256(verifier))', async () => {
     const verifier = 'dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk';
@@ -79,7 +94,7 @@ test('a failed start does not clear the verifier of a newer login', async () => 
     const env = makeEnv({fetchResult: {ok: false}});
     const baseFetch = env.fetch;
     env.fetch = async (...args) => {
-        env.sessionStorage.setItem('mattermost_oidc_desktop_verifier', 'n'.repeat(43)); // newer login started meanwhile
+        setVerifier(env, 'n'.repeat(43)); // newer login started meanwhile
         return baseFetch(...args);
     };
     await assert.rejects(startDesktopLogin({base: BASE, returnTo: '/', env}));
@@ -88,7 +103,7 @@ test('a failed start does not clear the verifier of a newer login', async () => 
 
 test('check navigates to a subpath return_to unchanged', async () => {
     const env = makeEnv({search: '?desktop_code=abc', fetchResult: {ok: true, body: {return_to: '/mattermost/team/town-square'}}});
-    env.sessionStorage.setItem('mattermost_oidc_desktop_verifier', 'v'.repeat(43));
+    setVerifier(env, 'v'.repeat(43));
     assert.equal(await checkDesktopLogin({base: BASE, env}), 'done');
     assert.deepEqual(env.calls.assign, ['/mattermost/team/town-square']);
 });
@@ -101,7 +116,7 @@ test('check without a code does nothing', async () => {
 
 test('check strips the code, redeems it in the body and navigates', async () => {
     const env = makeEnv({search: '?desktop_code=abc&redirect_to=%2Fx', fetchResult: {ok: true, body: {return_to: '/team'}}});
-    env.sessionStorage.setItem('mattermost_oidc_desktop_verifier', 'v'.repeat(43));
+    setVerifier(env, 'v'.repeat(43));
 
     assert.equal(await checkDesktopLogin({base: BASE, env}), 'done');
     assert.deepEqual(env.calls.replaced, ['/login?redirect_to=%2Fx']);
@@ -113,15 +128,43 @@ test('check strips the code, redeems it in the body and navigates', async () => 
     assert.equal(hasPendingDesktopLogin(env), false);
 });
 
-test('check without a verifier sends nothing', async () => {
+// see https://github.com/server-camp/mattermost-oidc-plugin/issues/57
+test('a login started in one tab is redeemable from another tab', async () => {
+    const storage = makeStorage();
+
+    const started = makeEnv({storage});
+    await startDesktopLogin({base: BASE, returnTo: '/', env: started});
+    const verifier = verifierOf(started);
+
+    // Desktop opens the deep link in a new tab, so the redeeming env has no session state of its own.
+    const redeeming = makeEnv({storage, search: '?desktop_code=abc', fetchResult: {ok: true, body: {return_to: '/team'}}});
+    assert.equal(await checkDesktopLogin({base: BASE, env: redeeming}), 'done');
+
+    const [{url, init}] = redeeming.calls.fetch;
+    assert.equal(url, `${BASE}/callback`);
+    assert.deepEqual(JSON.parse(init.body), {code: 'abc', verifier});
+    assert.deepEqual(redeeming.calls.assign, ['/team']);
+    assert.equal(hasPendingDesktopLogin(redeeming), false);
+});
+
+test('an expired pending login is rejected without a request', async () => {
     const env = makeEnv({search: '?desktop_code=abc'});
-    assert.equal(await checkDesktopLogin({base: BASE, env}), 'error');
+    setVerifier(env, 'v'.repeat(43), Date.now() - 1);
+
+    assert.equal(await checkDesktopLogin({base: BASE, env}), 'missing');
+    assert.equal(env.calls.fetch.length, 0);
+    assert.equal(hasPendingDesktopLogin(env), false);
+});
+
+test('check without a verifier reports a missing login and sends nothing', async () => {
+    const env = makeEnv({search: '?desktop_code=abc'});
+    assert.equal(await checkDesktopLogin({base: BASE, env}), 'missing');
     assert.equal(env.calls.fetch.length, 0);
 });
 
 test('a rejected code keeps the verifier for a retry', async () => {
     const env = makeEnv({search: '?desktop_code=abc', fetchResult: {ok: false}});
-    env.sessionStorage.setItem('mattermost_oidc_desktop_verifier', 'v'.repeat(43));
+    setVerifier(env, 'v'.repeat(43));
     assert.equal(await checkDesktopLogin({base: BASE, env}), 'error');
     assert.equal(hasPendingDesktopLogin(env), true);
     assert.equal(env.calls.assign.length, 0);

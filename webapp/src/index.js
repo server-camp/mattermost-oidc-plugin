@@ -11,6 +11,7 @@ const TAKEOVER_CARD_ID = 'oidc-no-methods-card';
 const DESKTOP_STATUS_TEXT = {
     starting: 'Redirecting to browser...',
     waiting: 'Authenticating in the browser, awaiting valid token.',
+    missing: 'This sign-in link has expired. Click the button to try again.',
     error: 'Something went wrong. Click the button to try again.',
 };
 

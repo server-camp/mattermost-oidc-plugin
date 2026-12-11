@@ -1,4 +1,39 @@
 const VERIFIER_KEY = 'mattermost_oidc_desktop_verifier';
+const PENDING_LOGIN_TTL_MS = 15 * 60 * 1000; // OAuth state lives 10 min, the desktop handoff code 120 s only
+
+const readVerifier = (env = window) => {
+    const raw = env.localStorage.getItem(VERIFIER_KEY);
+    if (!raw) return null;
+
+    let pending;
+    try {
+        pending = JSON.parse(raw);
+    } catch {
+        pending = null;
+    }
+
+    if (!pending || typeof pending.verifier !== 'string' || !Number.isFinite(pending.expiresAt) || pending.expiresAt <= Date.now()) {
+        env.localStorage.removeItem(VERIFIER_KEY);
+        return null;
+    }
+    return pending.verifier;
+};
+
+const saveVerifier = (verifier, env = window) => {
+    // localStorage is shared by all tabs of this server in the Desktop app (same Electron session), so a deep link opened in a new tab still finds it
+    // (see https://github.com/server-camp/mattermost-oidc-plugin/issues/57).
+    // The verifier only helps together with the single-use, 120 s desktop code.
+    env.localStorage.setItem(VERIFIER_KEY, JSON.stringify({
+        verifier,
+        expiresAt: Date.now() + PENDING_LOGIN_TTL_MS,
+    }));
+};
+
+const clearVerifier = (verifier, env = window) => {
+    if (readVerifier(env) === verifier) {  // only clear our own record, never a newer login's one.
+        env.localStorage.removeItem(VERIFIER_KEY);
+    }
+};
 
 export const isDesktopApp = (userAgent) => userAgent.includes('Mattermost') && userAgent.includes('Electron');
 
@@ -11,10 +46,10 @@ const base64url = (bytes) => btoa(String.fromCharCode(...new Uint8Array(bytes)))
 
 export const challengeOf = async (verifier, env = window) => base64url(await env.crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier)));
 
-// Opens the IdP in the system browser. Only a hash of the verifier leaves the app.
+// Opens the IdP in the system browser. The connect request carries only the challenge hash, never the verifier.
 export async function startDesktopLogin({base, returnTo, env = window}) {
     const verifier = base64url(env.crypto.getRandomValues(new Uint8Array(32)));
-    env.sessionStorage.setItem(VERIFIER_KEY, verifier);
+    saveVerifier(verifier, env);
 
     try {
         const query = `desktop_challenge=${await challengeOf(verifier, env)}&return_to=${encodeURIComponent(returnTo)}`;
@@ -28,7 +63,7 @@ export async function startDesktopLogin({base, returnTo, env = window}) {
         if (new URL(authorizeUrl).origin === env.location.origin) {
             throw new Error('Identity provider must not share the server origin');
         }
-        if (env.sessionStorage.getItem(VERIFIER_KEY) !== verifier) {
+        if (readVerifier(env) !== verifier) {
             return; // a newer login replaced this one
         }
 
@@ -36,14 +71,12 @@ export async function startDesktopLogin({base, returnTo, env = window}) {
         env.open(authorizeUrl);
     } catch (err) {
         // No browser login is pending, so the verifier is of no use. A newer login keeps its own.
-        if (env.sessionStorage.getItem(VERIFIER_KEY) === verifier) {
-            env.sessionStorage.removeItem(VERIFIER_KEY);
-        }
+        clearVerifier(verifier, env);
         throw err;
     }
 }
 
-// Redeems a desktop_code from the current URL. Resolves to 'done', 'error', or null if there is none.
+// Redeems a desktop_code from the current URL. Resolves to 'done', 'missing', 'error', or null if there is none.
 export async function checkDesktopLogin({base, env = window}) {
     const params = new URLSearchParams(env.location.search);
     const code = params.get('desktop_code');
@@ -54,9 +87,9 @@ export async function checkDesktopLogin({base, env = window}) {
     const rest = params.toString();
     env.history.replaceState(null, '', env.location.pathname + (rest ? `?${rest}` : '') + env.location.hash);
 
-    const verifier = env.sessionStorage.getItem(VERIFIER_KEY);
+    const verifier = readVerifier(env);
     if (!verifier) {
-        return 'error';
+        return 'missing';
     }
     const res = await env.fetch(`${base}/callback`, {
         method: 'POST',
@@ -66,9 +99,9 @@ export async function checkDesktopLogin({base, env = window}) {
     if (!res.ok) {
         return 'error';
     }
-    env.sessionStorage.removeItem(VERIFIER_KEY);
+    clearVerifier(verifier, env);
     env.location.assign(safeReturnTo((await res.json()).return_to));
     return 'done';
 }
 
-export const hasPendingDesktopLogin = (env = window) => env.sessionStorage.getItem(VERIFIER_KEY) !== null;
+export const hasPendingDesktopLogin = (env = window) => readVerifier(env) !== null;
