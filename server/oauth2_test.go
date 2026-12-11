@@ -1308,6 +1308,34 @@ func TestGetOrCreateUserAutoLink(t *testing.T) {
 		api.AssertExpectations(t)
 	})
 
+	t.Run("re-linked password account survives the profile sync (#61)", func(t *testing.T) {
+		id := model.NewId()
+		stored := &model.User{
+			Id: id, CreateAt: 1, UpdateAt: 1,
+			Email: email, Username: "alice",
+			AuthService: model.UserAuthServiceEmail,
+			Password:    "0f29b8fd5ef3705b61444f610aef388e1314c8dcc37aa414b2f452f52d7813df",
+		}
+		p, api := newEnv(stored)
+		api.On("UpdateUserAuth", id, linkCall()).Return(&model.UserAuth{AuthService: AuthService, AuthData: model.NewPointer(subject)}, nil)
+		api.On("KVSet", kvKey, []byte(id)).Return(nil)
+		api.On("UpdateUser", mock.Anything).Return(func(u *model.User) (*model.User, *model.AppError) {
+			// mirror core, which validates the user before persisting it
+			if err := u.IsValid(); err != nil {
+				return nil, err
+			}
+			return u, nil
+		})
+
+		syncInfo := &OIDCUserInfo{Subject: subject, Email: email, Username: "alice", FirstName: "Alice"}
+		user, err := p.getOrCreateUser(syncInfo, p.getConfiguration())
+		require.NoError(t, err)
+		require.Equal(t, id, user.Id)
+		require.Equal(t, "Alice", user.FirstName)
+		require.Empty(t, user.Password)
+		api.AssertExpectations(t)
+	})
+
 	t.Run("refuses account linked to another auth service", func(t *testing.T) {
 		stored := &model.User{Id: userID, Email: email, Username: "alice", AuthService: "ldap", AuthData: model.NewPointer("uid=alice,dc=example,dc=com")}
 		p, api := newEnv(stored)

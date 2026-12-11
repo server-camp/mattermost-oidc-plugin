@@ -622,7 +622,7 @@ func (p *Plugin) getOrCreateUser(userInfo *OIDCUserInfo, config *Configuration) 
 			}
 		}
 
-		user.AuthService, user.AuthData = AuthService, model.NewPointer(userInfo.Subject)
+		user.AuthService, user.AuthData, user.Password = AuthService, model.NewPointer(userInfo.Subject), "" // see https://github.com/server-camp/mattermost-oidc-plugin/issues/61
 		// Store OIDC subject -> user ID mapping after re-linking / migration
 		if setErr := p.API.KVSet(kvKey, []byte(user.Id)); setErr != nil {
 			p.API.LogWarn("Failed to store OIDC user mapping", "key", kvKey, "error", setErr.Error())
