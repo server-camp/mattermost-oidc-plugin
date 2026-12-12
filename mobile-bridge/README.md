@@ -14,30 +14,45 @@ Mattermost or it's enterprise-included OIDC feature itself.
 
 ## How it works
 
-The native app's SSO is hardcoded to two things we can't change in a plugin:
-it shows an OpenID button only when the **client config** says so, and it always
-posts the flow to the core endpoint `/oauth/openid/mobile_login`. The shim sits
-in front of Mattermost and bridges exactly those two points:
+Native clients' SSO is hardcoded to things we can't change in a plugin:
+they show an OpenID button only when the **client config** says so, and they
+always hit the legacy core SSO endpoints — on a Team Edition server a
+permanent 501: `/oauth/openid/mobile_login` (the official app), plus
+`/oauth/openid/login` and `/oauth/gitlab/{login,signup,mobile_login}`
+(core's web flows, also used as the "OAuth 2.0" SSO route by several
+third-party clients such as MattCha). The shim sits in front of Mattermost
+and bridges exactly those points, for any client whose User-Agent matches
+`MOBILE_UA_MATCH` (comma-separated):
 
 ```
                  ┌─────────────── your ingress (nginx/Traefik/Caddy) ───────────────┐
 mobile app  ───▶ │  /api/v4/config/client      ──▶ mobile-bridge ──▶ Mattermost     │
-                 │      (mobile UA only: inject EnableSignUpWithOpenId=true)         │
-                 │  /oauth/openid/mobile_login ──▶ mobile-bridge (302)               │
+                 │      (matching UA only: inject EnableSignUpWithOpenId=true)       │
+                 │  /oauth/{openid,gitlab}/{login,signup,mobile_login}               │
+                 │      matching UA → mobile-bridge (302), core SSO params → core    │
+                 │      other clients ─────────────────────▶ Mattermost (honest 501) │
                  │  everything else            ─────────────────────▶ Mattermost     │
                  └──────────────────────────────────────────────────────────────────┘
 
-flow (all inside the app's in-app browser / ASWebAuthenticationSession):
+mobile flow (inside the app's in-app browser / ASWebAuthenticationSession):
   app → /oauth/openid/mobile_login?redirect_to=mmauth://callback&…
       → 302 /plugins/mattermost-oidc/oauth2/connect?mobile_redirect=mmauth://callback
       → 302 IdP authorize  → user authenticates
       → IdP → /plugins/mattermost-oidc/oauth2/callback?code&state   (plugin)
       → HTML meta-refresh → mmauth://callback?MMAUTHTOKEN=…&MMCSRF=…&srv=…
       → app intercepts the scheme → logged in
+
+web flow (same browser the site runs in):
+  client → /oauth/openid/login (or /oauth/gitlab/login) → 302 plain connect
+      → plugin drives the OIDC flow → cookie session on the Mattermost origin
 ```
 
-Web and desktop clients are untouched (their config is passed through unchanged),
-so they keep using the plugin's own login button.
+Matching clients that carry core's own SSO parameters (`desktop_token`,
+`login_hint`, `t`, `id` — a real "Log in with SSO" button click or an invited
+signup) are proxied to Mattermost instead: the bridge does not implement
+invite flows, and core gives such clicks its own honest response rather than
+a redirect that could hang a desktop app. Non-matching clients are always
+proxied through untouched, so they keep using the plugin's own login button.
 
 ## Same-origin IdP (served under subpath)
 
@@ -93,21 +108,21 @@ button matches what you configured in the System Console for web/desktop.
 
 ## Ingress wiring
 
-Route the two mobile paths to the shim and send everything else (REST, WebSocket, files, `/plugins/...`) straight to Mattermost.
+Route the config path and the six legacy SSO paths to the shim and send everything else (REST, WebSocket, files, `/plugins/...`) straight to Mattermost.
 
 In case your IdP / OIDC provider runs under the same origin (at a subpath) as the Mattermost instance itself (see above), you will also need the additional routes marked as _optional_ in the examples below (see [#52](https://github.com/server-camp/mattermost-oidc-plugin/issues/52) for details).
 
 ### nginx
 
 ```nginx
-# two intercepted routes → shim
+# six intercepted SSO routes → shim (the last legacy route exists per provider)
 location = /api/v4/config/client {
     proxy_pass http://mobile-bridge:8066;
     proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
     proxy_set_header X-Forwarded-Proto $scheme;
     proxy_set_header Host              $http_host;
 }
-location = /oauth/openid/mobile_login { proxy_pass http://mobile-bridge:8066; }
+location ~ ^/oauth/(openid|gitlab)/(login|signup|mobile_login)$ { proxy_pass http://mobile-bridge:8066; }
 
 # optional: only needed when the IdP is on the Mattermost origin (e.g. served under a subpath)
 location = /plugins/mattermost-oidc/oauth2/connect {
@@ -147,7 +162,7 @@ services:
       - traefik.enable=true
       # specific routes → shim (higher priority than the catch-all)
   # the last two paths are optional and only needed when the IdP is on the Mattermost origin (subpath)
-  - traefik.http.routers.mm-bridge.rule=Host(`chat.example.com`) && (Path(`/api/v4/config/client`) || Path(`/oauth/openid/mobile_login`) || Path(`/plugins/mattermost-oidc/oauth2/connect`) || Path(`/oauth/start`))
+  - traefik.http.routers.mm-bridge.rule=Host(`chat.example.com`) && (Path(`/api/v4/config/client`) || PathReg(`^/oauth/(openid|gitlab)/(login|signup|mobile_login)$`) || Path(`/plugins/mattermost-oidc/oauth2/connect`) || Path(`/oauth/start`))
       - traefik.http.routers.mm-bridge.priority=100
       - traefik.http.routers.mm-bridge.service=mm-bridge
       - traefik.http.services.mm-bridge.loadbalancer.server.port=8066
@@ -168,7 +183,7 @@ services:
 ```caddy
 chat.example.com {
     # the last two are optional and only needed when the IdP is on the Mattermost origin
-    @bridge path /api/v4/config/client /oauth/openid/mobile_login /plugins/mattermost-oidc/oauth2/connect /oauth/start
+    @bridge path /api/v4/config/client /oauth/openid/login /oauth/openid/signup /oauth/openid/mobile_login /oauth/gitlab/login /oauth/gitlab/signup /oauth/gitlab/mobile_login /plugins/mattermost-oidc/oauth2/connect /oauth/start
     reverse_proxy @bridge mobile-bridge:8066
     reverse_proxy mattermost:8065
 }
@@ -179,7 +194,8 @@ chat.example.com {
 - **No button in the app** → the config rewrite isn't matching. The shim only
   advertises the button when the plugin's public config reports `enable=true`, so
   first confirm OIDC is **enabled** and working for web login. Then run the shim
-  with `DEBUG=1` and watch the logged `User-Agent`; adjust `MOBILE_UA_MATCH`.
+  with `DEBUG=1` and watch the logged `User-Agent`; adjust `MOBILE_UA_MATCH`
+  (comma-separated, e.g. `Mattermost Mobile/,MattCha`).
   Confirm the ingress actually routes `/api/v4/config/client` to the shim.
 - **Button appears, login fails after IdP** → check the plugin server logs.
   The app needs a non-empty `MMCSRF`; the plugin sets one. Verify the deep link

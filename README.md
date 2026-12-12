@@ -229,17 +229,20 @@ This plugin creates sessions directly after a successful OIDC flow and does **no
 
 ## Native mobile app
 
-The plugin's login button only renders in the web and desktop clients. The **native Mattermost mobile app** hardcodes its SSO to the core OpenID flow: it shows an OpenID button only when the *client config* advertises it, and always posts the flow to the core endpoint `/oauth/openid/mobile_login` — neither of which a plugin can influence.
+The plugin's login button only renders in the web and desktop clients. Native and third-party clients hardcode their SSO to legacy core endpoints, which on a Team Edition server permanently return 501: the **native Mattermost mobile app** shows an OpenID button only when the *client config* advertises it and always posts the flow to `/oauth/openid/mobile_login`; third-party clients (e.g. MattCha) hit `/oauth/openid/login` or the GitLab route `/oauth/gitlab/{login,signup,mobile_login}` — none of which a plugin can influence.
 
-To bridge this, the repository ships an optional reverse-proxy shim in [`mobile-bridge/`](mobile-bridge/README.md). Placed in front of Mattermost in your ingress, it intercepts exactly two paths for mobile clients and forwards everything else (REST, WebSocket, files, `/plugins/...`) untouched:
+To bridge this, the repository ships an optional reverse-proxy shim in [`mobile-bridge/`](mobile-bridge/README.md). Placed in front of Mattermost in your ingress, it intercepts the config path and the six legacy SSO paths for clients whose User-Agent matches `MOBILE_UA_MATCH` (comma-separated, e.g. `Mattermost Mobile/,MattCha`), and forwards everything else (REST, WebSocket, files, `/plugins/...`) untouched:
 
 ```
-mobile app ──▶ ingress ──▶ /api/v4/config/client      → bridge (inject EnableSignUpWithOpenId=true, mobile UA only)
-                           /oauth/openid/mobile_login → bridge (302 → plugin connect with mobile_redirect)
-                           everything else            → Mattermost
+mobile app ──▶ ingress ──▶ /api/v4/config/client      → bridge (inject EnableSignUpWithOpenId=true, matching UA only)
+                           /oauth/{openid,gitlab}/    → bridge (mobile_login: 302 → plugin connect with mobile_redirect;
+                           {login,signup,mobile_login}   login/signup: 302 → plain connect unless native callback;
+                           everything else            → Mattermost)
 ```
 
-The plugin side handles the mobile callback by handing the session token back to the app via its custom URL scheme (`mmauth://callback?MMAUTHTOKEN=…&MMCSRF=…&srv=…`), mirroring Mattermost core's `mobile_login` flow. Web and desktop clients are completely unaffected.
+Requests that carry core's own SSO parameters (`desktop_token`, `login_hint`, `t`, `id` — a real "Log in with SSO" click or an invited signup) are proxied to Mattermost untouched, as are non-matching clients.
+
+The plugin side handles the mobile callback by handing the session token back to the app via its custom URL scheme (`mmauth://callback?MMAUTHTOKEN=…&MMCSRF=…&srv=…`), mirroring Mattermost core's `mobile_login` flow. Web clients matching `MOBILE_UA_MATCH` go through the plugin's normal connect flow (cookie session in the same browser); all other clients are completely unaffected.
 
 
 ## Troubleshooting
