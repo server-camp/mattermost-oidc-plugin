@@ -18,9 +18,18 @@ func envOr(key, def string) string {
 	return def
 }
 
-// matchesMobileUA reports whether the User-Agent identifies the native app.
+// matchesMobileUA reports whether the User-Agent identifies a native or
+// third-party client. match is a comma-separated list of substrings —
+// whitespace around a comma is ignored, so "Mattermost Mobile/, MattCha"
+// matches either. Any hit marks a matching client.
 func matchesMobileUA(ua, match string) bool {
-	return match != "" && strings.Contains(ua, match)
+	for m := range strings.SplitSeq(match, ",") {
+		m = strings.TrimSpace(m)
+		if m != "" && strings.Contains(ua, m) {
+			return true
+		}
+	}
+	return false
 }
 
 // getNormalizedOrigin returns the normalized origin of u (lower-case scheme/host, default ports removed), or "" when u is not an absolute http(s) URL.
