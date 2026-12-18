@@ -41,7 +41,67 @@ Please note that the OIDC provider must support **PKCE S256** (standard with OAu
 5. Plugin exchanges the code for tokens, verifies the ID token
 6. Plugin creates/updates the Mattermost user and creates a session
 
-This covers **web and desktop** clients out of the box. For the **native mobile app**, an optional reverse-proxy shim ([`mobile-bridge/`](mobile-bridge/README.md)) is required — see [Native mobile app](#native-mobile-app) below.
+This covers **web and desktop** clients out of the box. For the **native mobile app** as well as some **third-party apps** (such as [MattCha](https://www.mattcha.app/)), an additional reverse-proxy shim ([`mobile-bridge/`](mobile-bridge/README.md)) is required — see [Native mobile app](#native-mobile-app) below.
+
+## Login flows
+Depending on what client you're connecting from, we have different ways (of different "complexity") to enable the SSO. For some of these, you'll additionally need the [mobile bridge](mobile-bridge/) mentioned above as an intercepting proxy.
+
+### 1. Browser / web app login
+This is the default path and easiest. Everything happens in the same browser tab. The button is injected into core's login page and from there on, everything's in under our control.
+
+```
+User on /login ──clicks plugin button──▶ /plugins/.../oauth2/connect
+    └─▶ plugin: state + PKCE + nonce, sets MMOIDCSTATE cookie, 302 ──▶ IdP
+    └─▶ user logs in at IdP
+    └─▶ IdP ──▶ /plugins/.../oauth2/callback?code&state
+    └─▶ plugin: checks state cookie + signature, exchanges code, verifies ID token
+    └─▶ sets MMAUTHTOKEN cookie, 302 back into Mattermost ──▶ logged in
+```
+
+### 2. Official desktop app
+The official Electron-based desktop app comes with two challenges: it can't navigate its main window to an external IdP, and it can't read cookies from the system browser. So the session must be *delivered* to the app, not stored in a browser. The plugin's injected button handles this via the webapp helper (`desktop_login.js`).
+
+```
+App ──clicks plugin button──▶ connect?desktop_challenge=SHA256(verifier)
+    └─▶ plugin answers JSON {authorize_url} (no 302, no cookie)
+    └─▶ app opens authorize_url in the SYSTEM browser
+    └─▶ user logs in at IdP ──▶ callback (no session created!)
+    └─▶ plugin stores a one-time 120 s code, shows a page redirecting to mattermost://<site>/login?desktop_code=…
+    └─▶ app intercepts the deep link, POSTs {code, verifier} ──▶ /oauth2/callback
+    └─▶ plugin: code consumed once, verifier must hash to the challenge → session
+```
+
+Think of it as a claimed voucher: the browser proves nothing but possession of the code. Only the app, holding the matching verifier, can redeem it.
+
+**Same-origin IdP variant ([#52](https://github.com/server-camp/mattermost-oidc-plugin/issues/52)):** if the IdP lives on the Mattermost domain, the app would open the authorize URL in-app (broken). The optional mobile-bridge (misleading name for this use case) intercepts this one response and swaps the authorize URL for a relative `/oauth/start?token=…` — a URL that Electron treats explicitly as "external" — which then 302s to the real IdP. Cross-origin IdPs are untouched.
+
+### 3. Official mobile app
+Require the bridge. 
+
+The app hardcodes two things a plugin can't change: it reads the *client config* to decide whether to show an OpenID button, and it posts the login to core's `/oauth/openid/mobile_login`. The bridge works around both points.
+
+```
+Hop 1  app ──▶ /api/v4/config/client (with UA: "Mattermost Mobile/…")
+       bridge: spoofs EnableSignUpWithOpenId=true (if plugin enabled) → button appears
+
+Hop 2  app hands the URL to the OS "embedded" browser
+       browser ──▶ /oauth/openid/mobile_login?redirect_to=mmauth://callback
+       bridge sees the native callback scheme → 302 to connect?mobile_redirect=mmauth://callback
+       → IdP → callback → plugin renders a page that auto-redirects to mmauth://callback?MMAUTHTOKEN=…&MMCSRF=…&srv=…
+       → app intercepts the scheme → logged in
+```
+
+### 4. Third-part desktop-class apps
+Require the bridge if the rely on either the original OIDC endpoints (like `/oauth/gitlab/login`) or the `mobile_login` routes. This is what the extra `MOBILE_UA_MATCH` config option is used for.
+
+* **Apps using the mobile_login routes** (MattCha's "OAuth 2.0" button, Oxide): identical to flow 3 — native callback → deep link.
+* **Apps using core's web routes** (/oauth/{openid,gitlab}/{login,signup}): if their UA matches, the bridge 302s them to plain connect → web flow → cookie session in the client's browser. This works for apps whose in-app browser shares the cookie jar with the app, but cannot work for anything that opens a separate system browser (that's what the `mobile_login`/desktop flows are for). A `redirect_to` that is neither an in-site http(s) page nor a native scheme (e.g. a foreign app callback like `myapp://done`) is rejected with a 400 rather than failing silently.
+
+### In Summary
+* Web = cookie in the same browser
+* Desktop = one-time code handed over a deep link and redeemed with a verifier
+* Mobile = token handed to the app's own URL scheme
+* Third-party = whichever of the above their route reaches, with the bridge translating
 
 ## Prerequisites
 
@@ -226,24 +286,6 @@ Note that Authentik doesn't have a `family_name` claim. Mattermost optimisticall
 This plugin creates sessions directly after a successful OIDC flow and does **not** evaluate Mattermost's built-in MFA. If users have Mattermost-level MFA configured, it will be bypassed when logging in via OIDC.
 
 **Recommendation:** Enforce MFA at the OIDC provider level instead (Keycloak, Authentik, Authelia, etc. all support this). This is the more robust approach — MFA is enforced for every login regardless of which client or plugin is used.
-
-## Native mobile app
-
-The plugin's login button only renders in the web and desktop clients. Native and third-party clients hardcode their SSO to legacy core endpoints, which on a Team Edition server permanently return 501: the **native Mattermost mobile app** shows an OpenID button only when the *client config* advertises it and always posts the flow to `/oauth/openid/mobile_login`; third-party clients (e.g. MattCha) hit `/oauth/openid/login` or the GitLab route `/oauth/gitlab/{login,signup,mobile_login}` — none of which a plugin can influence.
-
-To bridge this, the repository ships an optional reverse-proxy shim in [`mobile-bridge/`](mobile-bridge/README.md). Placed in front of Mattermost in your ingress, it intercepts the config path and the six legacy SSO paths and forwards everything else (REST, WebSocket, files, `/plugins/...`) untouched. The config rewrite and the web `login`/`signup` routes are gated by the User-Agent match (`MOBILE_UA_MATCH`, comma-separated, e.g. `Mattermost Mobile/,MattCha`); the `mobile_login` hop is not, because the app hands that request to an OS auth session / Custom Tab / external browser, which sends the browser's (not the app's) User-Agent — there, a native callback scheme in `redirect_to` (`mmauth://callback`) marks the app flow:
-
-```
-mobile app ──▶ ingress ──▶ /api/v4/config/client      → bridge (inject EnableSignUpWithOpenId=true, matching UA only)
-                           /oauth/{openid,gitlab}/    → bridge (mobile_login: 302 → plugin connect with mobile_redirect;
-                           {login,signup,mobile_login}   login/signup: 302 → plain connect unless native callback;
-                           everything else            → Mattermost)
-```
-
-Requests that carry core's own SSO parameters (`desktop_token`, `login_hint`, `t`, `id` — a real "Log in with SSO" click or an invited signup) are proxied to Mattermost untouched, as are non-matching clients.
-
-The plugin side handles the mobile callback by handing the session token back to the app via its custom URL scheme (`mmauth://callback?MMAUTHTOKEN=…&MMCSRF=…&srv=…`), mirroring Mattermost core's `mobile_login` flow. Web clients matching `MOBILE_UA_MATCH` go through the plugin's normal connect flow (cookie session in the same browser); all other clients are completely unaffected.
-
 
 ## Troubleshooting
 

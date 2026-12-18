@@ -1,9 +1,6 @@
 # mobile-bridge
 
-A tiny reverse-proxy shim that lets the **native Mattermost mobile app** — and,
-with the same-origin shunt below, the **desktop app against a same-origin IdP** —
-log in through the `mattermost-oidc` plugin on a server (e.g. Mostlymatter)
-where the built-in OpenID provider is not enabled.
+A tiny reverse-proxy shim that lets the **native Mattermost mobile app**, any **third-part desktop app** (if relying on the "native" SSO endpoints) and, with the "same-origin shunt" below, the official desktop app against a **same-origin IdP** log in through the `mattermost-oidc` plugin on a server (e.g. Mostlymatter) where the built-in OpenID provider is not enabled.
 
 ## ⚠️ Licensing note
 
@@ -19,62 +16,40 @@ request, not the app), so the bridge would unconditionally claim it.
 
 ## How it works
 
-Native clients' SSO is hardcoded to things we can't change in a plugin:
-they show an OpenID button only when the **client config** says so, and they
-always hit the legacy core SSO endpoints — on a Team Edition server a
-permanent 501: `/oauth/openid/mobile_login` (the official app), plus
-`/oauth/openid/login` and `/oauth/gitlab/{login,signup,mobile_login}`
-(core's web flows, also used as the "OAuth 2.0" SSO route by several
-third-party clients such as MattCha). The shim sits in front of Mattermost
-and bridges exactly those points. The config rewrite and the web
-`login`/`signup` routes are gated by the User-Agent match below; the
-`mobile_login` hop is not, because the app does not issue that request
-itself — it hands the URL to an OS auth session / Custom Tab / external
-browser, so it arrives with the *browser's* User-Agent (e.g. Firefox on
-Android). There, the native callback scheme in `redirect_to`
-(`mmauth://callback`) is what marks the app flow:
+Native clients' SSO is hardcoded to things we can't change as a plugin:
+they show an OpenID button only when the **client config** says so, and they always hit the original core SSO endpoints — on a Team Edition server this yields a permanent 501.
+Thus, we proxy `/oauth/openid/mobile_login` (the official app), plus `/oauth/openid/login` and `/oauth/gitlab/{login,signup,mobile_login}` (core's web flows, also used as the "OAuth 2.0" SSO route by several third-party clients such as MattCha).
+This shim sits in front of Mattermost and bridges exactly those points.
+The config rewrite and the web `login`/`signup` routes are gated by the `User-Agent` header (see below), while the `mobile_login` hop is not. There, the native callback scheme in `redirect_to` (`mmauth://callback`) is what marks the app flow.
 
-```
-                 ┌─────────────── your ingress (nginx/Traefik/Caddy) ───────────────┐
-mobile app  ───▶ │  /api/v4/config/client      ──▶ mobile-bridge ──▶ Mattermost     │
-                 │      (matching UA only: inject EnableSignUpWithOpenId=true)       │
-                 │  /oauth/{openid,gitlab}/{login,signup,mobile_login}               │
-                 │      mobile_login: native callback in redirect_to → bridge (302)  │
-                 │      login/signup: matching UA → bridge, core SSO params → core   │
-                 │      other requests ─────────────────────▶ Mattermost (honest 501)│
-                 │  everything else            ─────────────────────▶ Mattermost     │
-                 └──────────────────────────────────────────────────────────────────┘
+### Endpoints
+* **`/api/v4/config/client`:** fetch client config from Mattermost, inject `EnableSignUpWithOpenId=true` (for matching UAs) and return "spoofed" config as JSON
+* **`/oauth/{openid,gitlab}/mobile_login`**:
+  * With native callback scheme (`mmauth://callback`, `mmauthbeta://callback`): redirect into the plugin's connect endpoint, carrying the callback as `mobile_redirect` — the plugin then drives the OIDC flow and hands the session token back to the app via the deep link.
+  * Else: rejected with `400`. Without a native callback the completed login could not be handed back to the client, so fail honestly instead of silently hanging the app.
+  * Not gated by `User-Agent`: the app hands this URL to an OS auth session / Custom Tab / external browser, so the request arrives with the browser's UA — the native callback scheme in `redirect_to` is the reliable app marker here.
+* **`/oauth/{openid,gitlab}/{login,signup}`**: core's web flows, gated by the `User-Agent` match
+  * Matching client: redirect into the plugin's plain connect endpoint (plugin web session in the same browser). A native callback scheme in `redirect_to` is still carried as `mobile_redirect`, so app-style clients keep their deep-link flow.
+  * Non-matching client: proxied to Mattermost untouched. A foreign (non-http(s)) `redirect_to` is rejected with `400` instead of silently falling back to a cookie session the client can never read.
+* **`/plugins/mattermost-oidc/oauth2/connect`**: _Used for same-origin IdP, see below._
+* **`/oauth/start`**: _Used for same-origin IdP, see below._
 
-mobile flow (inside the app's in-app browser / ASWebAuthenticationSession):
-  app → /oauth/openid/mobile_login?redirect_to=mmauth://callback&…
-      → 302 /plugins/mattermost-oidc/oauth2/connect?mobile_redirect=mmauth://callback
-      → 302 IdP authorize  → user authenticates
-      → IdP → /plugins/mattermost-oidc/oauth2/callback?code&state   (plugin)
-      → HTML meta-refresh → mmauth://callback?MMAUTHTOKEN=…&MMCSRF=…&srv=…
-      → app intercepts the scheme → logged in
+You will have to configure your ingress / reverse proxy to route all these paths to the bridge, and everything else to the Mattermost instance itself directly.
 
-web flow (same browser the site runs in):
-  client → /oauth/openid/login (or /oauth/gitlab/login) → 302 plain connect
-      → plugin drives the OIDC flow → cookie session on the Mattermost origin
-      (a redirect_to that is neither an in-site http(s) landing page nor a
-      native callback scheme — e.g. a foreign app scheme — is rejected with 400)
-```
-
-Matching clients that carry core's own SSO parameters (`desktop_token`,
-`login_hint`, `t`, `id` — a real "Log in with SSO" button click or an invited
-signup) are proxied to Mattermost instead: the bridge does not implement
-invite flows, and core gives such clicks its own honest response rather than
-a redirect that could hang a desktop app. Non-matching clients are always
-proxied through untouched, so they keep using the plugin's own login button.
+Matching clients that carry core's own SSO parameters (`desktop_token`, `login_hint`, `t`, `id`, i.e. a real "Log in with SSO" button click or an invited signup)
+are proxied to Mattermost directly instead (not least because the bridge doesn't support invite flows currently),
+and core gives such clicks its own honest response rather than a redirect that could hang a desktop app. Non-matching clients are always proxied through untouched, so they keep using the plugin's own login button.
 
 ## Same-origin IdP (served under subpath)
 
-If your OIDC provider lives **on the Mattermost origin** (e.g. `https://mm.example.org/auth/...` via Keycloak on another subpath), you will need the mobile bridge shim to additionally intercept the initial connect request, see [#52](https://github.com/server-camp/mattermost-oidc-plugin/issues/52) for details.
+This is sort of the second "use case" of this bridge besides enabling SSO for mobile- and third-party app clients: support IdPs served under a subpath.
 
-To opt in, additionally route these two paths to the shim (they are marked *optional* in the [Ingress wiring](#ingress-wiring) examples below):
+If your OIDC provider lives **on the Mattermost origin** (e.g. `https://mm.example.org/auth/...` via Keycloak on another subpath), you will need this mobile bridge shim to additionally intercept the initial connect request, see [#52](https://github.com/server-camp/mattermost-oidc-plugin/issues/52) for details.
+
+To opt in, additionally route these two paths to the bridge (they are marked *optional* in the [Ingress wiring](#ingress-wiring) examples below):
 
 - `GET /plugins/mattermost-oidc/oauth2/connect` — only a `desktop_challenge` response **whose authorize URL is on the Mattermost origin** is rewritten. Web and mobile connect requests, and desktop logins against a cross-origin IdP, pass through untouched.
-- `GET /oauth/start` — unrolls the token (unknown/expired token → 410).
+- `GET /oauth/start` — unrolls the token, i.e. redirects to the plugin's _true_ connect endpoint (unknown / expired token → 410).
 
 The shim determines the Mattermost origin from the inbound request's forwarding headers (`X-Forwarded-Proto`, `X-Forwarded-Host` / `Host`) or the public client config (`SiteURL`). If `SiteURL` lookup fails, it keeps the previous always-shunt behavior. Cross-origin desktop logins pass through untouched.
 
@@ -99,25 +74,19 @@ docker run -p 8066:8066 -e UPSTREAM=http://mattermost:8065 -e OPENID_BUTTON_TEXT
 
 ### Environment variables
 
-| Var                   | Default                                   | Purpose                                                                         |
-|-----------------------|-------------------------------------------|---------------------------------------------------------------------------------|
-| `LISTEN`              | `:8066`                                   | Listen address                                                                  |
-| `UPSTREAM`            | `http://127.0.0.1:8065`                   | Internal Mattermost URL (may include a path prefix)                             |
-| `PLUGIN_CONNECT_PATH` | `/plugins/mattermost-oidc/oauth2/connect` | Plugin connect endpoint                                                         |
-| `PLUGIN_CONFIG_PATH`  | `/plugins/mattermost-oidc/api/v1/config`  | Plugin public-config endpoint (for auto button text/color)                      |
-| `MOBILE_UA_MATCH`     | `Mattermost Mobile/`                      | UA substring that marks the native app                                          |
-| `OPENID_BUTTON_TEXT`  | *(empty → auto)*                          | Button label. Empty = pulled from the plugin config; set to force a fixed value |
-| `OPENID_BUTTON_COLOR` | *(empty → auto)*                          | Button color. Empty = pulled from the plugin config                             |
+| Var                   | Default                                   | Purpose                                                                           |
+|-----------------------|-------------------------------------------|-----------------------------------------------------------------------------------|
+| `LISTEN`              | `:8066`                                   | Listen address                                                                    |
+| `UPSTREAM`            | `http://127.0.0.1:8065`                   | Internal Mattermost URL (may include a path prefix)                               |
+| `PLUGIN_CONNECT_PATH` | `/plugins/mattermost-oidc/oauth2/connect` | Plugin connect endpoint                                                           |
+| `PLUGIN_CONFIG_PATH`  | `/plugins/mattermost-oidc/api/v1/config`  | Plugin public-config endpoint (for auto button text/color)                        |
+| `MOBILE_UA_MATCH`     | `Mattermost Mobile/`                      | UA substring that marks the native app (comma-separated)                                            |
+| `OPENID_BUTTON_TEXT`  | *(empty → auto)*                          | Button label. Empty = pulled from the plugin config; set to force a fixed value   |
+| `OPENID_BUTTON_COLOR` | *(empty → auto)*                          | Button color. Empty = pulled from the plugin config                               |
 | `DESKTOP_SIGNING_KEY` | *(empty → random)*                        | Optional HMAC key for `/oauth/start` tokens. Set to retain tokens across restarts |
-| `DEBUG`               | *(empty)*                                 | Set to `1` for verbose logs (UA matching and desktop-shunt decisions)            |
+| `DEBUG`               | *(empty)*                                 | Set to `1` for verbose logs (UA matching and desktop-shunt decisions)             |
 
-Route matching uses the **public** paths (`/api/v4/config/client`, `/plugins/.../connect`);
-an `UPSTREAM` path prefix (e.g. `http://mattermost:8065/mm`) is preserved for the backend request
-and does not affect the route checks.
-
-When `OPENID_BUTTON_TEXT` / `OPENID_BUTTON_COLOR` are unset, the shim fetches them
-from the plugin's public config (`PLUGIN_CONFIG_PATH`, cached ~60s) so the mobile
-button matches what you configured in the System Console for web/desktop.
+When `OPENID_BUTTON_TEXT` / `OPENID_BUTTON_COLOR` are unset, the shim fetches them from the plugin's public config (`PLUGIN_CONFIG_PATH`, cached ~60s) so the mobile button matches what you configured in the System Console for web/desktop.
 
 ## Ingress wiring
 
@@ -162,8 +131,7 @@ location ~ /api/v[0-9]+/(users/)?websocket$ {
 }
 ```
 
-> The exact-match `location =` blocks take priority over `location /`, so only
-> those requests hit the shim.
+> The exact-match `location =` blocks take priority over `location /`, so only those requests hit the shim.
 
 ### Traefik (docker labels)
 
@@ -174,8 +142,8 @@ services:
     labels:
       - traefik.enable=true
       # specific routes → shim (higher priority than the catch-all)
-  # the last two paths are optional and only needed when the IdP is on the Mattermost origin (subpath)
-  - traefik.http.routers.mm-bridge.rule=Host(`chat.example.com`) && (Path(`/api/v4/config/client`) || PathReg(`^/oauth/(openid|gitlab)/(login|signup|mobile_login)$`) || Path(`/plugins/mattermost-oidc/oauth2/connect`) || Path(`/oauth/start`))
+    # the last two paths are optional and only needed when the IdP is on the Mattermost origin (subpath)
+    - traefik.http.routers.mm-bridge.rule=Host(`chat.example.com`) && (Path(`/api/v4/config/client`) || PathReg(`^/oauth/(openid|gitlab)/(login|signup|mobile_login)$`) || Path(`/plugins/mattermost-oidc/oauth2/connect`) || Path(`/oauth/start`))
       - traefik.http.routers.mm-bridge.priority=100
       - traefik.http.routers.mm-bridge.service=mm-bridge
       - traefik.http.services.mm-bridge.loadbalancer.server.port=8066
