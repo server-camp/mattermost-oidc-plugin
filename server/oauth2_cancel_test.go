@@ -18,9 +18,8 @@ import (
 
 // See https://github.com/server-camp/mattermost-oidc-plugin/issues/49.
 //
-// Mattermost hands the plugin an httpResponseWriterRPCClient (server/public/plugin/http.go) that fetches its header map
-// via a "Plugin.Header" RPC. Once the request has been canceled the stream is gone, the call fails, the cached map stays nil,
-// and the first w.Header().Set(...) in renderError panics.
+// Mattermost hands the plugin an httpResponseWriterRPCClient (server/public/plugin/http.go) that fetches its header map via a "Plugin.Header" RPC.
+// Once the request has been canceled the stream is gone, the call fails, the cached map stays nil, and the first w.Header().Set(...) in renderError panics.
 type rpcResponseWriter struct { // mimics plugin.httpResponseWriterRPCClient
 	ctx    context.Context
 	header http.Header

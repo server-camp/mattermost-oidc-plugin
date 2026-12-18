@@ -242,11 +242,7 @@ func (p *Plugin) initOIDCProvider() error {
 		return fmt.Errorf("configuration changed during discovery")
 	}
 
-	p.API.LogInfo("OIDC provider initialized successfully",
-		"issuer_url", config.IssuerURL,
-		"redirect_url", redirectURL,
-		"pkce", "S256",
-	)
+	p.API.LogInfo("OIDC provider initialized successfully", "issuer_url", config.IssuerURL, "redirect_url", redirectURL, "pkce", "S256")
 	return nil
 }
 
@@ -290,12 +286,7 @@ func (p *Plugin) withRecovery(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		defer func() {
 			if err := recover(); err != nil {
-				p.API.LogError(
-					"recovered from a panic",
-					"url", r.URL.String(),
-					"error", err,
-					"stack", string(debug.Stack()),
-				)
+				p.API.LogError("recovered from a panic", "url", r.URL.String(), "error", err, "stack", string(debug.Stack()))
 			}
 		}()
 		next.ServeHTTP(w, r)

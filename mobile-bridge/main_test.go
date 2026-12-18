@@ -86,10 +86,8 @@ func TestHandleMobileSSORoute(t *testing.T) {
 	})
 
 	t.Run("bridges regardless of User-Agent (browser-issued request)", func(t *testing.T) {
-		// The app hands the mobile_login URL to an OS auth session / Custom
-		// Tab / external browser, so the request arrives with the browser's
-		// UA (e.g. Firefox on Android). The native callback in redirect_to
-		// marks the app flow — the UA must not gate it.
+		// The app hands the mobile_login URL to an OS auth session / Custom Tab / external browser, so the request arrives with the browser's UA (e.g. Firefox on Android).
+		// The native callback in redirect_to marks the app flow — the UA must not gate it.
 		req := httptest.NewRequest(http.MethodGet, "/oauth/openid/mobile_login?redirect_to=mmauth%3A%2F%2Fcallback", nil)
 		req.Header.Set("User-Agent", webUA)
 		rec := httptest.NewRecorder()
@@ -172,9 +170,7 @@ func TestHandleWebSSORoute(t *testing.T) {
 	handler := handleWebSSORoute(cfg, proxy)
 
 	t.Run("web redirect_to is not forwarded as a callback", func(t *testing.T) {
-		// core's own web flow: redirect_to is an in-site landing page, so the
-		// bridge must forward to the plain connect endpoint, without
-		// mobile_redirect — and must not reject the request.
+		// core's own web flow: redirect_to is an in-site landing page, so the bridge must forward to the plain connect endpoint, without mobile_redirect — and must not reject the request.
 		req := httptest.NewRequest(http.MethodGet, "/oauth/openid/login?redirect_to=https%3A%2F%2Fchat.example.com%2Ffoobar", nil)
 		req.Header.Set("User-Agent", mobileUA)
 		rec := httptest.NewRecorder()
@@ -238,8 +234,7 @@ func TestHandleWebSSORoute(t *testing.T) {
 	})
 }
 
-// newTestUpstream returns a server that answers both the client-config route and
-// the plugin public-config route (both live behind the same upstream host).
+// newTestUpstream returns a server that answers both the client-config route and the plugin public-config route (both live behind the same upstream host).
 func newTestUpstream(enable bool) *httptest.Server {
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -258,16 +253,14 @@ func newTestUpstream(enable bool) *httptest.Server {
 	}))
 }
 
-// noRedirectClient returns a client that surfaces /oauth/start (302/410/405) as
-// responses instead of following them.
+// noRedirectClient returns a client that surfaces /oauth/start (302/410/405) as responses instead of following them.
 func noRedirectClient() *http.Client {
 	return &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error {
 		return http.ErrUseLastResponse
 	}}
 }
 
-// getClientConfig runs a request through the shim (with a plugin reporting the
-// given enable state) and returns the decoded /api/v4/config/client JSON object.
+// getClientConfig runs a request through the shim (with a plugin reporting the given enable state) and returns the decoded /api/v4/config/client JSON object.
 func getClientConfig(t *testing.T, cfg config, ua string, enable bool) map[string]string {
 	t.Helper()
 	upstream := newTestUpstream(enable)
@@ -416,10 +409,8 @@ func TestHealthz(t *testing.T) {
 	}
 }
 
-// connectThroughShim runs a GET against the shim's connect route and returns
-// the response status and its decoded JSON object (nil if the body is not JSON).
-// siteURL is served from the client-config route; pass "" to simulate an
-// upstream without one (the shim then keeps the legacy always-shunt behavior).
+// connectThroughShim runs a GET against the shim's connect route and returns the response status and its decoded JSON object (nil if the body is not JSON).
+// siteURL is served from the client-config route; pass "" to simulate an upstream without one (the shim then keeps the legacy always-shunt behavior).
 func connectThroughShim(t *testing.T, cfg config, upstreamBody string, upstreamStatus int, query, siteURL string) (int, map[string]any) {
 	t.Helper()
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -810,8 +801,7 @@ func TestHandleDesktopStart(t *testing.T) {
 	})
 }
 
-// newProxyTestUpstream answers the legacy SSO routes with core's Team-Edition
-// 501, so tests can prove pass-through vs. bridging.
+// newProxyTestUpstream answers the legacy SSO routes with core's Team-Edition 501, so tests can prove pass-through vs. bridging.
 func newProxyTestUpstream() *httptest.Server {
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/oauth/") {
@@ -867,9 +857,7 @@ func TestBridgedRoutes(t *testing.T) {
 	})
 
 	t.Run("mobile_login bridges regardless of User-Agent", func(t *testing.T) {
-		// the app hands the mobile_login URL to an OS auth session / Custom
-		// Tab / external browser, so the request carries the browser's UA —
-		// the native callback in redirect_to marks the app flow, not the UA.
+		// the app hands the mobile_login URL to an OS auth session / Custom Tab / external browser, so the request carries the browser's UA — the native callback in redirect_to marks the app flow, not the UA.
 		for _, path := range mobileSSORoutes {
 			resp := get(path+"?redirect_to=mmauth%3A%2F%2Fcallback", webUA)
 			defer resp.Body.Close()
@@ -913,9 +901,7 @@ func TestBridgedRoutes(t *testing.T) {
 	})
 
 	t.Run("SSO passthrough bodies are never rewritten", func(t *testing.T) {
-		// The passthrough proxy must not run the client-config rewrite: a
-		// proxied SSO response that happens to be JSON must reach the client
-		// byte-for-byte, or the bridge would lie to the real SSO flow.
+		// The passthrough proxy must not run the client-config rewrite: a proxied SSO response that happens to be JSON must reach the client byte-for-byte, or the bridge would lie to the real SSO flow.
 		const rawConfig = `{"EnableSignUpWithOpenId":"false"}`
 		rewritable := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/json")

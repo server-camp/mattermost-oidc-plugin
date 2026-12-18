@@ -9,10 +9,8 @@ import (
 	"github.com/mattermost/mattermost/server/public/model"
 )
 
-// clientSecretEnvVar is the fixed name of an environment variable of the Mattermost
-// server process. When it is set to a non-empty value it overrides the ClientSecret
-// setting, so the credential can be kept out of the plugin configuration entirely
-// (e.g. injected from a Kubernetes Secret or a docker env file).
+// clientSecretEnvVar is the fixed name of an environment variable of the Mattermost server process.
+// When it is set to a non-empty value it overrides the ClientSecret setting, so the credential can be kept out of the plugin configuration entirely (e.g. injected from a Kubernetes Secret or a docker env file).
 const clientSecretEnvVar = "MM_OIDC_CLIENT_SECRET"
 
 // See https://github.com/server-camp/mattermost-oidc-plugin/issues/51
@@ -25,9 +23,8 @@ const (
 	AutoLinkModeMigrate = "migrate"
 )
 
-// autoLinkSources lists the login methods an account can be migrated from
-// AuthService itself is included on purpose: selecting it allows re-linking accounts of this plugin to a new subject,
-// which is only needed after switching the identity provider.
+// autoLinkSources lists the login methods an account can be migrated from.
+// AuthService itself is included on purpose: selecting it allows re-linking accounts of this plugin to a new subject, which is only needed after switching the identity provider.
 var autoLinkSources = []string{
 	model.UserAuthServiceGitlab,
 	model.ServiceOpenid,
@@ -61,8 +58,8 @@ type Configuration struct {
 	AutoUpdateUsername   bool   `json:"AutoUpdateUsername"`
 	DefaultTeam          string `json:"DefaultTeam"`
 
-	// AutoLinkByEmail is the boolean setting replaced by AutoLinkMode. It is only
-	// read to derive AutoLinkMode for configurations saved by older versions.
+	// AutoLinkByEmail is the boolean setting replaced by AutoLinkMode.
+	// It is only read to derive AutoLinkMode for configurations saved by older versions.
 	AutoLinkByEmail bool `json:"AutoLinkByEmail"`
 }
 
@@ -97,9 +94,7 @@ func (c *Configuration) IsValid() error {
 	return nil
 }
 
-// getClientSecret resolves the secret without copying it into the saved settings:
-// the MM_OIDC_CLIENT_SECRET environment variable wins when non-empty, otherwise the
-// ClientSecret setting is used.
+// getClientSecret resolves the secret without copying it into the saved settings: the MM_OIDC_CLIENT_SECRET environment variable wins when non-empty, otherwise the ClientSecret setting is used.
 func (c *Configuration) getClientSecret() (string, error) {
 	if secret := os.Getenv(clientSecretEnvVar); secret != "" {
 		return secret, nil

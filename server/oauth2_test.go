@@ -1222,8 +1222,7 @@ func TestClientSecretEnvironmentLifecycle(t *testing.T) {
 	if strings.Contains(rec.Body.String(), "environment-secret") {
 		t.Fatal("public configuration exposed the secret")
 	}
-	// Removing the environment variable (without a stored secret) invalidates the
-	// configuration on the next reload and fails closed.
+	// Removing the environment variable (without a stored secret) invalidates the configuration on the next reload and fails closed.
 	t.Setenv(clientSecretEnvVar, "")
 	cfg.ButtonText = "Log in with SSO"
 	if err := p.OnConfigurationChange(); err != nil {
@@ -1245,11 +1244,8 @@ func TestClientSecretEnvironmentLifecycle(t *testing.T) {
 	}
 }
 
-// TestGetOrCreateUserAutoLink covers the guard added for #48: auto-linking by
-// email may only convert local email/password accounts. An account that is
-// already linked to another login method must never be re-linked, while an
-// account linked to this very subject must still be able to log in even when
-// its KV mapping is gone.
+// TestGetOrCreateUserAutoLink covers the guard added for #48: auto-linking by email may only convert local email/password accounts.
+// An account that is already linked to another login method must never be re-linked, while an account linked to this very subject must still be able to log in even when its KV mapping is gone.
 func TestGetOrCreateUserAutoLink(t *testing.T) {
 	const (
 		subject = "idp-subject-1"
@@ -1259,9 +1255,7 @@ func TestGetOrCreateUserAutoLink(t *testing.T) {
 	kvKey := KVOIDCUserPrefix + subject
 	info := &OIDCUserInfo{Subject: subject, Email: email, Username: "alice"}
 
-	// newEnv returns a plugin where the subject has no KV mapping yet (first
-	// login with this subject) and GetUserByEmail finds an account as described
-	// by stored.
+	// newEnv returns a plugin where the subject has no KV mapping yet (first login with this subject) and GetUserByEmail finds an account as described by stored.
 	newEnv := func(stored *model.User) (*Plugin, *plugintest.API) {
 		api := &plugintest.API{}
 		p := &Plugin{}
@@ -1295,8 +1289,7 @@ func TestGetOrCreateUserAutoLink(t *testing.T) {
 	})
 
 	t.Run("links email/password account (auth service 'email')", func(t *testing.T) {
-		// Core stores AuthService "email" on local password accounts; these are
-		// the migration target, so they must stay linkable.
+		// Core stores AuthService "email" on local password accounts; these are the migration target, so they must stay linkable.
 		stored := &model.User{Id: userID, Email: email, Username: "alice", AuthService: model.UserAuthServiceEmail}
 		p, api := newEnv(stored)
 		api.On("UpdateUserAuth", userID, linkCall()).Return(&model.UserAuth{AuthService: AuthService, AuthData: model.NewPointer(subject)}, nil)
@@ -1361,8 +1354,7 @@ func TestGetOrCreateUserAutoLink(t *testing.T) {
 	})
 
 	t.Run("repairs mapping for account already linked to this subject", func(t *testing.T) {
-		// The link succeeded back then but the KVSet failed; the same subject
-		// must not be locked out of its own account.
+		// The link succeeded back then but the KVSet failed; the same subject must not be locked out of its own account.
 		stored := &model.User{Id: userID, Email: email, Username: "alice", AuthService: AuthService, AuthData: model.NewPointer(subject)}
 		p, api := newEnv(stored)
 		api.On("KVSet", kvKey, []byte(userID)).Return(nil)
@@ -1388,8 +1380,7 @@ func TestGetOrCreateUserAutoLink(t *testing.T) {
 	})
 }
 
-// TestGetOrCreateUserAutoLinkModes covers which existing accounts a first login
-// with an unknown subject may take over in each auto-link mode (#48, #51).
+// TestGetOrCreateUserAutoLinkModes covers which existing accounts a first login with an unknown subject may take over in each auto-link mode (#48, #51).
 func TestGetOrCreateUserAutoLinkModes(t *testing.T) {
 	const (
 		subject = "idp-subject-1"
@@ -1511,8 +1502,7 @@ func TestGetOrCreateUserAutoLinkModes(t *testing.T) {
 	})
 }
 
-// TestGetOrCreateUserStaleMapping covers a KV mapping whose account no longer
-// belongs to the subject: it must not grant access any more.
+// TestGetOrCreateUserStaleMapping covers a KV mapping whose account no longer belongs to the subject: it must not grant access any more.
 func TestGetOrCreateUserStaleMapping(t *testing.T) {
 	const (
 		subject = "old-subject"

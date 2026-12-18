@@ -18,10 +18,8 @@ func envOr(key, def string) string {
 	return def
 }
 
-// matchesMobileUA reports whether the User-Agent identifies a native or
-// third-party client. match is a comma-separated list of substrings —
-// whitespace around a comma is ignored, so "Mattermost Mobile/, MattCha"
-// matches either. Any hit marks a matching client.
+// matchesMobileUA reports whether the User-Agent identifies a native or third-party client.
+// match is a comma-separated list of substrings — whitespace around a comma is ignored, so "Mattermost Mobile/, MattCha" matches either.
 func matchesMobileUA(ua, match string) bool {
 	for m := range strings.SplitSeq(match, ",") {
 		m = strings.TrimSpace(m)
@@ -116,8 +114,6 @@ func hmacSHA256(key []byte, data string) []byte {
 	return mac.Sum(nil)
 }
 
-// hasAnyParam reports whether the query carries any of the given parameters
-// with a non-empty value.
 func hasAnyParam(q url.Values, names []string) bool {
 	for _, n := range names {
 		if q.Get(n) != "" {
@@ -125,4 +121,12 @@ func hasAnyParam(q url.Values, names []string) bool {
 		}
 	}
 	return false
+}
+
+func isWebRedirectTarget(redirect string) bool {
+	u, err := url.Parse(redirect)
+	if err != nil {
+		return false
+	}
+	return u.Scheme == "" || u.Scheme == "http" || u.Scheme == "https"
 }

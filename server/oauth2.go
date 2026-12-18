@@ -26,12 +26,9 @@ const (
 	// stateExpiry is how long an OAuth state token is valid.
 	stateExpiry = 10 * time.Minute
 
-	// oidcStateCookie holds the OAuth state token in the browser that started the
-	// flow. It is set at /oauth2/connect and required to match the state at
-	// /oauth2/callback (web), binding the flow to that browser. Without it,
-	// an attacker could pre-generate a valid code+state for their own IdP account and
-	// feed the callback to a victim, silently logging the victim into the attacker's
-	// account (login CSRF). The mobile and desktop flows are exempt (see the callback).
+	// oidcStateCookie holds the OAuth state token in the browser that started the flow. It is set at /oauth2/connect and required to match the state at /oauth2/callback (web), binding the flow to that browser.
+	// Without it, an attacker could pre-generate a valid code+state for their own IdP account and feed the callback to a victim, silently logging the victim into the attacker's account (login CSRF).
+	// The mobile and desktop flows are exempt (see the callback).
 	oidcStateCookie = "MMOIDCSTATE"
 )
 
@@ -43,30 +40,22 @@ type OAuthState struct {
 	Token    string `json:"token"`
 	CreateAt int64  `json:"create_at"`
 	ReturnTo string `json:"return_to"`
-	// MobileRedirect, when set, is the native app's custom URL scheme callback
-	// (e.g. mmauth://callback). Its presence switches the callback into mobile
-	// mode: instead of setting a session cookie, the token is handed back to the
-	// app via the deep link, mirroring core's /oauth/<service>/mobile_login flow.
+	// MobileRedirect, when set, is the native app's custom URL scheme callback (e.g. mmauth://callback).
+	// Its presence switches the callback into mobile mode: instead of setting a session cookie, the token is handed back to the app via the deep link, mirroring core's /oauth/<service>/mobile_login flow.
 	MobileRedirect string `json:"mobile_redirect,omitempty"`
 	// DesktopChallenge is the PKCE-style challenge of the Desktop app that started a system-browser login.
 	DesktopChallenge string `json:"desktop_challenge,omitempty"`
 	// CodeVerifier is the PKCE S256 verifier (RFC 7636). Stored in KV, never in the URL state parameter.
 	CodeVerifier string `json:"code_verifier,omitempty"`
-	// Nonce is sent on the authorization request and must match the ID token
-	// nonce claim after verification (OIDC Core 3.1.3.7).
+	// Nonce is sent on the authorization request and must match the ID token nonce claim after verification (OIDC Core 3.1.3.7).
 	Nonce string `json:"nonce,omitempty"`
 }
 
-// allowedMobileSchemes are the exact custom-scheme callback URLs the native
-// Mattermost apps register for SSO deep links (mmauth:// = production app,
-// mmauthbeta:// = beta build). The native app always sends the bare callback;
-// we append the token query ourselves.
+// allowedMobileSchemes are the exact custom-scheme callback URLs the native Mattermost apps register for SSO deep links (mmauth:// = production app, mmauthbeta:// = beta build).
+// The native app always sends the bare callback; we append the token query ourselves.
 var allowedMobileSchemes = []string{"mmauth://callback", "mmauthbeta://callback"}
 
-// isAllowedMobileScheme reports whether the redirect target is one of the known
-// app callback URLs. It matches the full base (optionally followed by a query)
-// rather than a loose prefix, so a crafted host/path such as
-// "mmauth://callback.evil.com" is rejected.
+// isAllowedMobileScheme reports whether the redirect target is one of the known app callback URLs. It matches the full base (optionally followed by a query) rather than a loose prefix, so a crafted host/path such as "mmauth://callback.evil.com" is rejected.
 func isAllowedMobileScheme(redirect string) bool {
 	for _, s := range allowedMobileSchemes {
 		if redirect == s || strings.HasPrefix(redirect, s+"?") {
@@ -118,9 +107,8 @@ func (p *Plugin) handleOAuth2Connect(w http.ResponseWriter, r *http.Request) {
 	// Store state in KV with expiry information
 	returnTo := safeReturnTo(r.URL.Query().Get("return_to"))
 
-	// Mobile login: the native app reaches this endpoint (via the front proxy
-	// rewriting /oauth/openid/mobile_login) and passes its custom-scheme callback
-	// as mobile_redirect. Reject anything that is not a known app scheme.
+	// Mobile login: the native app reaches this endpoint (via the front proxy rewriting /oauth/openid/mobile_login) and passes its custom-scheme callback as mobile_redirect.
+	// Reject anything that is not a known app scheme.
 	mobileRedirect := r.URL.Query().Get("mobile_redirect")
 	if mobileRedirect != "" && !isAllowedMobileScheme(mobileRedirect) {
 		p.API.LogWarn("Rejected mobile_redirect with disallowed scheme", "redirect", mobileRedirect)
@@ -181,9 +169,7 @@ func (p *Plugin) handleOAuth2Connect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Bind this flow to the initiating browser: the callback (web) requires a
-	// cookie matching this state token, so a code+state pre-generated by an attacker
-	// cannot be replayed into a victim's browser (login CSRF).
+	// Bind this flow to the initiating browser: the callback (web) requires a cookie matching this state token, so a code+state pre-generated by an attacker cannot be replayed into a victim's browser (login CSRF).
 	p.setStateCookie(w, stateToken)
 	http.Redirect(w, r, authURL, http.StatusFound)
 }
@@ -206,10 +192,8 @@ func (p *Plugin) consumeKV(key string) ([]byte, error) {
 	return value, nil
 }
 
-// handleOAuth2Callback processes the callback from the OIDC provider after
-// the user has authenticated. It validates the state, exchanges the code
-// for tokens, verifies the ID token, and either creates or updates the
-// Mattermost user account.
+// handleOAuth2Callback processes the callback from the OIDC provider after the user has authenticated.
+// It validates the state, exchanges the code for tokens, verifies the ID token, and either creates or updates the Mattermost user account.
 func (p *Plugin) handleOAuth2Callback(w http.ResponseWriter, r *http.Request) {
 	config := p.getConfiguration()
 	if !config.Enable {
@@ -261,11 +245,9 @@ func (p *Plugin) handleOAuth2Callback(w http.ResponseWriter, r *http.Request) {
 	isMobile := state.MobileRedirect != ""
 	isDesktop := state.DesktopChallenge != ""
 
-	// Login-CSRF protection (web): the browser finishing the flow must be the
-	// one that started it, proven by the state cookie set at connect. The mobile
-	// deep-link flow is exempt — the token is handed straight to the app rather than
-	// via a shared browser session, and its in-app auth session may not round-trip the
-	// cookie. Reject before the token exchange to avoid needless work.
+	// Login-CSRF protection (web): the browser finishing the flow must be the one that started it, proven by the state cookie set at connect.
+	// The mobile deep-link flow is exempt — the token is handed straight to the app rather than via a shared browser session, and its in-app auth session may not round-trip the cookie.
+	// Reject before the token exchange to avoid needless work.
 	if !isMobile && !isDesktop {
 		if !stateCookieMatches(r, stateToken) {
 			p.API.LogWarn("OAuth state cookie missing or mismatched — possible login CSRF")
@@ -380,10 +362,8 @@ func (p *Plugin) handleOAuth2Callback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Mobile login: hand the session token back to the native app through its custom
-	// URL scheme, mirroring core's /oauth/<service>/mobile_login (token + CSRF appended
-	// to the deep link, delivered via an HTML auto-redirect page rather than a 302 —
-	// a custom-scheme navigation must originate from within the page).
+	// Mobile login: hand the session token back to the native app through its custom URL scheme, mirroring core's /oauth/<service>/mobile_login
+	// (token + CSRF appended to the deep link, delivered via an HTML auto-redirect page rather than a 302 — a custom-scheme navigation must originate from within the page).
 	if isMobile {
 		p.renderMobileAuthComplete(w, state.MobileRedirect, session.Token, csrfToken)
 		return
@@ -414,16 +394,13 @@ func (p *Plugin) createLoginSession(r *http.Request, mmUser *model.User, isMobil
 		userAgent = userAgent[:256]
 	}
 
-	// The native app refuses to complete login unless MMCSRF is non-empty. Bearer-token
-	// (mobile) API calls are not CSRF-checked server-side, but we persist the token in
-	// session Props so Session.GetCSRF() stays consistent with what we hand the app.
+	// The native app refuses to complete login unless MMCSRF is non-empty.
+	// Bearer-token (mobile) API calls are not CSRF-checked server-side, but we persist the token in session Props so Session.GetCSRF() stays consistent with what we hand the app.
 	csrfToken := model.NewId()
 
-	// IsOAuth must be false: it is reserved for sessions backed by a Mattermost
-	// OAuth-app access token. Our session has no OAuthAccessData row, so setting
-	// IsOAuth=true makes logout's RevokeSession → RevokeAccessToken fail with
-	// "could not get token" (HTTP 500). Core SSO logins also use IsOAuth=false and
-	// flag OAuth via the isOAuthUser session prop instead.
+	// IsOAuth must be false: it is reserved for sessions backed by a Mattermost OAuth-app access token.
+	// Our session has no OAuthAccessData row, so setting IsOAuth=true makes logout's RevokeSession → RevokeAccessToken fail with "could not get token" (HTTP 500).
+	// Core SSO logins also use IsOAuth=false and flag OAuth via the isOAuthUser session prop instead.
 	session, appErr := p.API.CreateSession(&model.Session{
 		UserId:        mmUser.Id,
 		Roles:         mmUser.GetRawRoles(),
@@ -444,12 +421,8 @@ func (p *Plugin) createLoginSession(r *http.Request, mmUser *model.User, isMobil
 	return session, csrfToken, nil
 }
 
-// renderMobileAuthComplete renders an HTML page that redirects the in-app browser to the
-// native app's custom URL scheme with the session token (MMAUTHTOKEN), CSRF token
-// (MMCSRF) and SiteURL (srv) attached. This mirrors Mattermost core's
-// utils.RenderMobileAuthComplete: a custom-scheme navigation has to come from within the
-// page (meta refresh / link), not an HTTP 302, for the app's ASWebAuthenticationSession
-// to intercept it.
+// renderMobileAuthComplete renders an HTML page that redirects the in-app browser to the native app's custom URL scheme with the session token (MMAUTHTOKEN), CSRF token (MMCSRF) and SiteURL (srv) attached.
+// This mirrors Mattermost core's utils.RenderMobileAuthComplete: a custom-scheme navigation has to come from within the page (meta refresh / link), not an HTTP 302, for the app's ASWebAuthenticationSession to intercept it.
 func (p *Plugin) renderMobileAuthComplete(w http.ResponseWriter, redirectTo, token, csrf string) {
 	u, err := url.Parse(redirectTo)
 	if err != nil {
@@ -599,8 +572,7 @@ func (p *Plugin) getOrCreateUser(userInfo *OIDCUserInfo, config *Configuration) 
 		if !config.CanAutoLink(user) {
 			// See https://github.com/server-camp/mattermost-oidc-plugin/issues/48 and #51
 			// The account already logs in through another method (LDAP, SAML, another OAuth provider, or a different OIDC subject) or is a bot / remote account.
-			// Re-linking would transfer the account to whoever controls the email at the IdP (email is not an authoritative claim),
-			// so we only proceed for login methods / sources an administrator opted in for being allowed for migration.
+			// Re-linking would transfer the account to whoever controls the email at the IdP (email is not an authoritative claim), so we only proceed for login methods / sources an administrator opted in for being allowed for migration.
 			p.API.LogWarn("Refusing to auto-link: account is already linked to another login", "user_id", user.Id, "auth_service", user.AuthService, "auto_link_mode", mode)
 			return nil, fmt.Errorf("user with email %s is already linked to another login, refusing to re-link", userInfo.Email)
 		}
@@ -674,11 +646,7 @@ func (p *Plugin) getOrCreateUser(userInfo *OIDCUserInfo, config *Configuration) 
 		if teamErr == nil && team != nil {
 			_, memberErr := p.API.CreateTeamMember(team.Id, createdUser.Id)
 			if memberErr != nil {
-				p.API.LogWarn("Failed to add user to default team",
-					"user_id", createdUser.Id,
-					"team", config.DefaultTeam,
-					"error", memberErr.Error(),
-				)
+				p.API.LogWarn("Failed to add user to default team", "user_id", createdUser.Id, "team", config.DefaultTeam, "error", memberErr.Error())
 			}
 		} else {
 			p.API.LogWarn("Default team not found", "team", config.DefaultTeam)
@@ -798,9 +766,8 @@ func (p *Plugin) verifyAndExtractState(signedState string) (string, error) {
 	return token, nil
 }
 
-// setStateCookie stores the OAuth state token in a short-lived, browser-bound cookie
-// at connect time. HttpOnly (no need for JS access) and SameSite=Lax so it still
-// accompanies the top-level GET redirect back from the identity provider.
+// setStateCookie stores the OAuth state token in a short-lived, browser-bound cookie at connect time.
+// HttpOnly (no need for JS access) and SameSite=Lax so it still accompanies the top-level GET redirect back from the identity provider.
 func (p *Plugin) setStateCookie(w http.ResponseWriter, token string) {
 	http.SetCookie(w, &http.Cookie{
 		Name:     oidcStateCookie,
@@ -826,9 +793,8 @@ func (p *Plugin) clearStateCookie(w http.ResponseWriter) {
 	})
 }
 
-// stateCookieMatches reports whether the request carries the state cookie set at
-// connect and its value matches the state token from the callback. The comparison is
-// constant-time. A missing or empty cookie returns false.
+// stateCookieMatches reports whether the request carries the state cookie set at connect and its value matches the state token from the callback.
+// The comparison is constant-time. A missing or empty cookie returns false.
 func stateCookieMatches(r *http.Request, token string) bool {
 	c, err := r.Cookie(oidcStateCookie)
 	if err != nil || c.Value == "" {
