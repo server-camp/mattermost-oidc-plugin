@@ -367,6 +367,7 @@ func rewriteClientConfig(cfg config, client *http.Client, cache *buttonCache, re
 	if getRequestPath(resp.Request) != clientConfigPath {
 		return nil
 	}
+	resp.Header.Add("Vary", "User-Agent")
 	ua := resp.Request.Header.Get("User-Agent")
 	isMobile := matchesMobileUA(ua, cfg.mobileUAMatch)
 	if cfg.debug {

@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -343,6 +344,54 @@ func TestRewriteClientConfig(t *testing.T) {
 		}
 		if m["OpenIdButtonColor"] != "#ABCDEF" {
 			t.Errorf("OpenIdButtonColor = %q, want %q", m["OpenIdButtonColor"], "#ABCDEF")
+		}
+	})
+}
+
+func TestClientConfigVary(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		ua   string
+	}{
+		{"rewritten (mobile)", mobileUA},
+		{"untouched (web)", webUA},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			upstream := newTestUpstream(true)
+			defer upstream.Close()
+			cfg := baseConfig()
+			cfg.upstream = upstream.URL
+			shim := httptest.NewServer(newHandler(cfg, &http.Client{Timeout: 5 * time.Second}, &buttonCache{ttl: time.Minute}))
+			defer shim.Close()
+
+			req, _ := http.NewRequest(http.MethodGet, shim.URL+"/api/v4/config/client", nil)
+			req.Header.Set("User-Agent", tc.ua)
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatalf("request failed: %v", err)
+			}
+			defer resp.Body.Close()
+			if vary := resp.Header.Values("Vary"); !slices.Contains(vary, "User-Agent") {
+				t.Errorf("Vary = %v, want it to include User-Agent", vary)
+			}
+		})
+	}
+
+	t.Run("connect response carries no Vary", func(t *testing.T) {
+		upstream := newTestUpstream(true)
+		defer upstream.Close()
+		cfg := baseConfig()
+		cfg.upstream = upstream.URL
+		shim := httptest.NewServer(newHandler(cfg, &http.Client{Timeout: 5 * time.Second}, &buttonCache{ttl: time.Minute}))
+		defer shim.Close()
+
+		resp, err := http.Get(shim.URL + cfg.pluginConnectPath)
+		if err != nil {
+			t.Fatalf("request failed: %v", err)
+		}
+		defer resp.Body.Close()
+		if vary := resp.Header.Values("Vary"); slices.Contains(vary, "User-Agent") {
+			t.Errorf("Vary = %v, want no User-Agent on the connect route", vary)
 		}
 	})
 }
