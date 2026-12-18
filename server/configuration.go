@@ -49,6 +49,7 @@ type Configuration struct {
 	EmailClaim           string `json:"EmailClaim"`
 	FirstNameClaim       string `json:"FirstNameClaim"`
 	LastNameClaim        string `json:"LastNameClaim"`
+	NameClaim            string `json:"NameClaim"`
 	PositionClaim        string `json:"PositionClaim"`
 	EmailVerifiedClaim   string `json:"EmailVerifiedClaim"`
 	RequireEmailVerified bool   `json:"RequireEmailVerified"`

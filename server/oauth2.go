@@ -504,6 +504,20 @@ func (p *Plugin) extractUserInfo(ctx context.Context, idToken *oidc.IDToken, oau
 		EmailVerified: getBoolClaim(claims, config.EmailVerifiedClaim),
 	}
 
+	// For providers that only expose a combined name: fall back to splitting it, like Mattermost's own GitLab provider does.
+	// The dedicated first/last name claims win when present, and each side of the split only fills in a name the provider did not send itself.
+	if name := strings.TrimSpace(getStringClaim(claims, config.NameClaim)); name != "" {
+		first, last := splitFullName(name)
+		// Special treatment for cases like https://github.com/goauthentik/authentik/issues/23231, where give_name and name (aka. "full name") are identical -> prefer the split instead, i.e. instead
+		// Before https://github.com/server-camp/mattermost-oidc-plugin/issues/54, Authentik login for a user with IdP name "Foo Bar Baz" resulted in first_name="Foo Bar Baz", last_name="", now this changed to first_name="Foo", last_name="Bar Baz", but that's reasonable.
+		if own := strings.TrimSpace(info.FirstName); own == "" || own == name {
+			info.FirstName = first
+		}
+		if own := strings.TrimSpace(info.LastName); own == "" || own == name {
+			info.LastName = last
+		}
+	}
+
 	info.Username = strings.TrimSpace(info.Username) // blank username claim counts as absent, so it can never rename users later
 
 	// Fallback: use email prefix as username if no username claim found
@@ -887,6 +901,19 @@ func getStringClaim(claims map[string]interface{}, key string) string {
 		}
 	}
 	return ""
+}
+
+// copied from https://github.com/mattermost/mattermost/blob/bff0ab4116e92967806e681143be437579f7119d/server/channels/app/oauthproviders/gitlab/gitlab.go#L52-L61
+func splitFullName(name string) (first, last string) {
+	parts := strings.Fields(name)
+	if len(parts) == 0 {
+		return "", ""
+	}
+	first = parts[0]
+	if len(parts) > 1 {
+		last = strings.Join(parts[1:], " ")
+	}
+	return first, last
 }
 
 func getBoolClaim(claims map[string]interface{}, key string) *bool {

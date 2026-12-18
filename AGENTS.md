@@ -49,7 +49,7 @@ Tests cover configuration validation, scope parsing, username sanitization, OIDC
 
 **OAuth2 flow:** the end-to-end behavior for web, desktop and mobile clients is documented in the README ("Login flows", "Security"); the code-level invariants are noted on the `oauth2.go` bullet above and in the file's own comments.
 
-**Plugin settings** are defined in `plugin.json` (19 settings) and documented in the README ("Configuration"). The `EncryptionKey` for state signing is auto-generated on first activation and kept out of the plugin config entirely. The `ClientSecret` setting can be overridden by the `MM_OIDC_CLIENT_SECRET` environment variable of the Mattermost server process (read at activation and on configuration change; non-empty value wins — see the README's "Client secret from the environment").
+**Plugin settings** are defined in `plugin.json` (20 settings) and documented in the README ("Configuration"). The `EncryptionKey` for state signing is auto-generated on first activation and kept out of the plugin config entirely. The `ClientSecret` setting can be overridden by the `MM_OIDC_CLIENT_SECRET` environment variable of the Mattermost server process (read at activation and on configuration change; non-empty value wins — see the README's "Client secret from the environment").
 
 ## CI
 

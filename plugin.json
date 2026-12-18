@@ -4,7 +4,7 @@
     "description": "OpenID Connect (OIDC) authentication plugin for Mostlymatter/Mattermost. Enables SSO login via any standard OIDC provider (Keycloak, Authentik, Authelia, Dex, etc.) without requiring an Enterprise license.",
     "homepage_url": "https://server.camp",
     "icon_path": "assets/oidc-icon.svg",
-    "version": "0.8.2",
+    "version": "0.8.3",
     "min_server_version": "9.0.0",
     "server": {
         "executables": {
@@ -102,6 +102,13 @@
                 "type": "text",
                 "help_text": "The OIDC claim to use for the user's last name.",
                 "default": "family_name"
+            },
+            {
+                "key": "NameClaim",
+                "display_name": "Full Name Claim",
+                "type": "text",
+                "help_text": "The OIDC claim holding the user's combined full name (standard: 'name'). Used as a fallback when the first or last name claim is missing: the first word becomes the first name, the remaining words the last name, like Mattermost's own GitLab SSO. Leave empty to disable splitting.",
+                "default": "name"
             },
             {
                 "key": "PositionClaim",

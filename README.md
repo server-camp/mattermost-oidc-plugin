@@ -193,6 +193,7 @@ Go to **System Console → Plugins → OIDC Authentication**:
 | **Email Claim**                          | OIDC claim for email              | `email`                                               |
 | **First Name Claim**                     | OIDC claim for first name         | `given_name`                                          |
 | **Last Name Claim**                      | OIDC claim for last name          | `family_name`                                         |
+| **Full Name Claim**                      | OIDC claim for the combined name  | `name`                                                |
 | **Position Claim**                       | OIDC claim for position/job title | `position`                                            |
 | **Email Verified Claim**                 | OIDC claim for email verification | _(empty, set to `email_verified` to enable)_          |
 | **Require Email Verified**               | Reject login if claim is not true | `false`                                               |
@@ -201,6 +202,8 @@ Go to **System Console → Plugins → OIDC Authentication**:
 | **Migrate Accounts From**                | Login methods to migrate from     | `GitLab`                                              |
 | **Update Usernames on Login**            | Rename to the username claim      | `false`                                               |
 | **Default Team**                         | Team slug for new users           | `main`                                                |
+
+First and last names are read from the **First Name Claim** and **Last Name Claim**. When one of them is missing, the **Full Name Claim** (default `name`, the OIDC standard claim) is used as a fallback: its first word becomes the first name, the remaining words the last name, the same way Mattermost's own GitLab SSO splits a combined name. A dedicated claim that carries the very combined name is not trusted either (some providers, such as Authentik, put the full name into `given_name`), so the split applies there too. This makes providers that only send a single name field (such as Dex or Authentik) work without configuration. Leave the setting empty to disable the fallback.
 
 #### Linking existing accounts
 
@@ -268,7 +271,7 @@ After saving, the Mattermost / Mostlymatter server must be restarted.
 3. Discovery Endpoint:
    https://sso.example.com/application/o/mostlymatter/.well-known/openid-configuration
 
-Note that Authentik doesn't have a `family_name` claim. Mattermost optimistically skips parsing the family name if not present.
+Note that Authentik doesn't have a `family_name` claim and its default mapping puts the full name into `given_name` (see [authentik#23231](https://github.com/goauthentik/authentik/issues/23231)). Mattermost optimistically skips parsing the family name if not present. With the default **Full Name Claim** of `name`, the first and last name are derived from the combined `name` claim: the first word becomes the first name, the remaining words the last name. The full name that Authentik sends as `given_name` is recognized as such and ignored. Note also that Authentik's default `email` mapping always sends `email_verified: false`, so **Require Email Verified** must stay off unless you customize the mapping.
 
 ## Security
 
