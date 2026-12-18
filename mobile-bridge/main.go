@@ -2,8 +2,10 @@
 // mobile app — and, optionally, the desktop app with a same-origin IdP — perform
 // OIDC login via the mattermost-oidc plugin.
 //
-// It intercepts exactly four routes; everything else must be routed straight to
-// Mattermost by your ingress (nginx / Traefik / Caddy). See README.md.
+// It intercepts only the routes listed below (the client-config route, the
+// six legacy SSO routes, and the two desktop-shunt routes); everything else
+// must be routed straight to Mattermost by your ingress (nginx / Traefik /
+// Caddy). See README.md.
 //
 //  1. GET /api/v4/config/client
 //     For requests coming from a matching client (User-Agent contains any
@@ -584,6 +586,12 @@ var webSSORoutes = []string{
 // account id). A request with any of them is proxied to Mattermost untouched —
 // even from a matching client — so it receives the server's honest response
 // instead of a bridge redirect that could hang a desktop app.
+//
+// TODO: `t` and `id` are generic names, so a harmless cache-buster or
+// tracking param on a login route also trips passthrough and turns a login
+// the bridge could have served into core's 501. Scoping `t`/`id` to the
+// signup routes (where invites actually carry them) and `desktop_token`/
+// `login_hint` to the login routes would avoid such false positives.
 var upstreamSSOParams = []string{"desktop_token", "login_hint", "t", "id"}
 
 // hasAnyParam reports whether the query carries any of the given parameters
@@ -678,12 +686,16 @@ func handleMobileSSORoute(cfg config, proxy http.Handler) http.HandlerFunc {
 
 // handleWebSSORoute turns a legacy core login/signup request from a matching
 // client into a redirect to the plugin connect endpoint. These are core's web
-// flows: a redirect_to here is core's in-site landing page, not an app
-// callback, so it is NOT forwarded and the client goes through the plugin's
-// normal web flow (it is logged in in the same browser and returns to the
-// site). Only a native callback scheme — which some third-party app-style
-// clients pass on the login route — is carried as mobile_redirect, so those
-// keep their deep-link flow. Everything else passes through to Mattermost.
+// flows: a redirect_to here is core's in-site landing page (relative path or
+// http(s) URL), not an app callback, so it is NOT forwarded and the client
+// goes through the plugin's normal web flow (it is logged in in the same
+// browser and returns to the site). Only a native callback scheme — which some
+// third-party app-style clients pass on the login route — is carried as
+// mobile_redirect, so those keep their deep-link flow. Any other scheme
+// (e.g. a foreign app callback such as myapp://done) cannot complete a web
+// login, so — like on the mobile_login routes — the request is rejected with
+// an honest 400 instead of silently falling back to a cookie session the
+// client can never read. Everything else passes through to Mattermost.
 func handleWebSSORoute(cfg config, proxy http.Handler) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if requiresPassthrough(cfg, r) {
@@ -694,10 +706,31 @@ func handleWebSSORoute(cfg config, proxy http.Handler) http.HandlerFunc {
 		mobileRedirect := ""
 		if redirectTo != "" && isAllowedMobileScheme(redirectTo) {
 			mobileRedirect = redirectTo
+		} else if redirectTo != "" && !isWebRedirectTarget(redirectTo) {
+			if cfg.debug {
+				log.Printf("%s: unsupported callback scheme %q, rejecting", r.URL.Path, redirectTo)
+			}
+			http.Error(w, fmt.Sprintf(
+				"redirect_to %q cannot complete login here: it is neither an in-site http(s) landing page nor one of this server's supported app callback schemes (%s)",
+				redirectTo, strings.Join([]string{"mmauth://callback", "mmauthbeta://callback"}, ", "),
+			), http.StatusBadRequest)
+			return
 		}
 		if cfg.debug {
 			log.Printf("%s: redirect_to=%q -> mobile_redirect=%v", r.URL.Path, redirectTo, mobileRedirect != "")
 		}
 		http.Redirect(w, r, bridgeConnectTarget(cfg, mobileRedirect), http.StatusFound)
 	}
+}
+
+// isWebRedirectTarget reports whether redirect_to plausibly names an in-site
+// web landing page: a relative path or an absolute http(s) URL — the only
+// shapes core's web flows receive from a browser. Any other (non-empty) scheme
+// is an app callback that a web login can never complete.
+func isWebRedirectTarget(redirect string) bool {
+	u, err := url.Parse(redirect)
+	if err != nil {
+		return false
+	}
+	return u.Scheme == "" || u.Scheme == "http" || u.Scheme == "https"
 }

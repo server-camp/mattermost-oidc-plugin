@@ -45,6 +45,8 @@ mobile flow (inside the app's in-app browser / ASWebAuthenticationSession):
 web flow (same browser the site runs in):
   client → /oauth/openid/login (or /oauth/gitlab/login) → 302 plain connect
       → plugin drives the OIDC flow → cookie session on the Mattermost origin
+      (a redirect_to that is neither an in-site http(s) landing page nor a
+      native callback scheme — e.g. a foreign app scheme — is rejected with 400)
 ```
 
 Matching clients that carry core's own SSO parameters (`desktop_token`,

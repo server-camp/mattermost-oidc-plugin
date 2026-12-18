@@ -183,6 +183,32 @@ func TestHandleWebSSORoute(t *testing.T) {
 		}
 	})
 
+	t.Run("relative redirect_to is accepted as a web landing page", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/oauth/openid/login?redirect_to=%2Ffoobar", nil)
+		req.Header.Set("User-Agent", mobileUA)
+		rec := httptest.NewRecorder()
+		handler(rec, req)
+		if rec.Code != http.StatusFound {
+			t.Fatalf("status = %d, want %d", rec.Code, http.StatusFound)
+		}
+		if loc := rec.Header().Get("Location"); loc != cfg.pluginConnectPath {
+			t.Errorf("Location = %q, want the plain %q", loc, cfg.pluginConnectPath)
+		}
+	})
+
+	t.Run("foreign app callback scheme fails honestly", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/oauth/gitlab/login?redirect_to=myapp%3A%2F%2Fdone", nil)
+		req.Header.Set("User-Agent", mobileUA)
+		rec := httptest.NewRecorder()
+		handler(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("status = %d, want %d", rec.Code, http.StatusBadRequest)
+		}
+		if body := rec.Body.String(); !strings.Contains(body, "myapp://done") {
+			t.Errorf("body = %q, want it to name the rejected callback", body)
+		}
+	})
+
 	t.Run("non-matching client passes through", func(t *testing.T) {
 		req := httptest.NewRequest(http.MethodGet, "/oauth/openid/login", nil)
 		req.Header.Set("User-Agent", webUA)
@@ -785,10 +811,12 @@ func TestBridgedRoutes(t *testing.T) {
 	})
 
 	t.Run("unsupported callback scheme fails honestly", func(t *testing.T) {
-		resp := get("/oauth/openid/mobile_login?redirect_to=myapp%3A%2F%2Fdone", mobileUA)
-		defer resp.Body.Close()
-		if resp.StatusCode != http.StatusBadRequest {
-			t.Errorf("status = %d, want %d", resp.StatusCode, http.StatusBadRequest)
+		for _, path := range []string{"/oauth/openid/mobile_login", "/oauth/gitlab/login"} {
+			resp := get(path+"?redirect_to=myapp%3A%2F%2Fdone", mobileUA)
+			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusBadRequest {
+				t.Errorf("%s: status = %d, want %d", path, resp.StatusCode, http.StatusBadRequest)
+			}
 		}
 	})
 
