@@ -12,6 +12,11 @@ sets, if OpenID Connect ist configured, so the native app shows an OpenID
 login button and routes login through the plugin. It does **not** modify
 Mattermost or it's enterprise-included OIDC feature itself.
 
+On a server where native SSO is already licensed and working, do **not** route
+these paths to the shim: it would take over the app's working SSO flow. The
+`mobile_login` hop cannot be gated by User-Agent (the OS browser issues that
+request, not the app), so the bridge would unconditionally claim it.
+
 ## How it works
 
 Native clients' SSO is hardcoded to things we can't change in a plugin:
@@ -21,16 +26,22 @@ permanent 501: `/oauth/openid/mobile_login` (the official app), plus
 `/oauth/openid/login` and `/oauth/gitlab/{login,signup,mobile_login}`
 (core's web flows, also used as the "OAuth 2.0" SSO route by several
 third-party clients such as MattCha). The shim sits in front of Mattermost
-and bridges exactly those points, for any client whose User-Agent matches
-`MOBILE_UA_MATCH` (comma-separated):
+and bridges exactly those points. The config rewrite and the web
+`login`/`signup` routes are gated by the User-Agent match below; the
+`mobile_login` hop is not, because the app does not issue that request
+itself — it hands the URL to an OS auth session / Custom Tab / external
+browser, so it arrives with the *browser's* User-Agent (e.g. Firefox on
+Android). There, the native callback scheme in `redirect_to`
+(`mmauth://callback`) is what marks the app flow:
 
 ```
                  ┌─────────────── your ingress (nginx/Traefik/Caddy) ───────────────┐
 mobile app  ───▶ │  /api/v4/config/client      ──▶ mobile-bridge ──▶ Mattermost     │
                  │      (matching UA only: inject EnableSignUpWithOpenId=true)       │
                  │  /oauth/{openid,gitlab}/{login,signup,mobile_login}               │
-                 │      matching UA → mobile-bridge (302), core SSO params → core    │
-                 │      other clients ─────────────────────▶ Mattermost (honest 501) │
+                 │      mobile_login: native callback in redirect_to → bridge (302)  │
+                 │      login/signup: matching UA → bridge, core SSO params → core   │
+                 │      other requests ─────────────────────▶ Mattermost (honest 501)│
                  │  everything else            ─────────────────────▶ Mattermost     │
                  └──────────────────────────────────────────────────────────────────┘
 

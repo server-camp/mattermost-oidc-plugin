@@ -18,21 +18,25 @@
 //
 //  2. GET /oauth/{openid,gitlab}/{login,signup,mobile_login}
 //     Native apps and third-party clients hardcode these legacy core SSO
-//     endpoints, which on a Team Edition server return a permanent 501. A
-//     matching client is redirected into the plugin's connect endpoint to
-//     run the OIDC flow there. The mobile_login routes are the native-app
-//     flow: their redirect_to must be the app's custom-scheme callback and
-//     is carried as mobile_redirect — the plugin then drives the OIDC flow
-//     and hands the session back to the app via the deep link. The
-//     login/signup routes are core's web flows: without a native callback
-//     scheme the client is forwarded to the plain connect endpoint (plugin
-//     web session). Requests that carry core's own SSO query parameters
-//     (desktop_token, login_hint, t, id — a real "Log in with SSO" button
-//     click or an invited signup) are proxied to Mattermost instead: the
-//     bridge does not implement invite flows, and core gives such clicks
-//     its own honest response rather than a bridge redirect that could
-//     hang a desktop app.
-//     Non-matching clients are always proxied through untouched.
+//     endpoints, which on a Team Edition server return a permanent 501. The
+//     mobile_login routes are the native-app flow: any request whose
+//     redirect_to is the app's custom-scheme callback is redirected into the
+//     plugin's connect endpoint, carrying it as mobile_redirect — the plugin
+//     then drives the OIDC flow and hands the session back to the app via the
+//     deep link. These routes are deliberately NOT gated by User-Agent
+//     matching: the app hands the mobile_login URL to an OS auth session /
+//     Custom Tab / external browser, so the request arrives with the
+//     browser's UA; the native callback scheme is the reliable app marker.
+//     The login/signup routes are core's web flows and ARE gated by the
+//     MOBILE_UA_MATCH match: a matching client is forwarded to the plain
+//     connect endpoint (plugin web session), carrying redirect_to only when
+//     it is a native callback scheme. Requests that carry core's own SSO
+//     query parameters (desktop_token, login_hint, t, id — a real "Log in
+//     with SSO" button click or an invited signup) are proxied to Mattermost
+//     instead: the bridge does not implement invite flows, and core gives
+//     such clicks its own honest response rather than a bridge redirect that
+//     could hang a desktop app.
+//     Non-matching clients on the web routes are proxied through untouched.
 //
 //  3. GET /plugins/mattermost-oidc/oauth2/connect (desktop_challenge only)
 //
@@ -594,17 +598,6 @@ var webSSORoutes = []string{
 // `login_hint` to the login routes would avoid such false positives.
 var upstreamSSOParams = []string{"desktop_token", "login_hint", "t", "id"}
 
-// hasAnyParam reports whether the query carries any of the given parameters
-// with a non-empty value.
-func hasAnyParam(q url.Values, names []string) bool {
-	for _, n := range names {
-		if q.Get(n) != "" {
-			return true
-		}
-	}
-	return false
-}
-
 // isAllowedMobileScheme mirrors the plugin's own oauth2.isAllowedMobileScheme:
 // only the native apps' exact callback URLs (optionally with a query appended)
 // can complete a deep-link login.
@@ -617,17 +610,20 @@ func isAllowedMobileScheme(redirect string) bool {
 	return false
 }
 
-// requiresPassthrough reports whether the request must be forwarded to
-// Mattermost untouched: a non-matching client (its legacy SSO route gets
-// core's honest answer) or a matching client whose URL carries core's own SSO
+// hasCoreSSOParams reports whether the request query carries core's own SSO
 // parameters (desktop_token & co — a real "Log in with SSO" click or an
-// invite follow must reach core, not a bridge redirect that hangs a desktop
-// app at "Redirecting to browser ...").
-func requiresPassthrough(cfg config, r *http.Request) bool {
-	if !matchesMobileUA(r.Header.Get("User-Agent"), cfg.mobileUAMatch) {
-		return true
-	}
+// invite follow). Such a request must reach core, not a bridge redirect that
+// could hang a desktop app at "Redirecting to browser ...".
+func hasCoreSSOParams(r *http.Request) bool {
 	return hasAnyParam(r.URL.Query(), upstreamSSOParams)
+}
+
+// requiresWebPassthrough reports whether a login/signup request must be
+// forwarded to Mattermost untouched: a non-matching client (its legacy SSO
+// route gets core's honest answer) or any client whose URL carries core's own
+// SSO parameters (see hasCoreSSOParams).
+func requiresWebPassthrough(cfg config, r *http.Request) bool {
+	return !matchesMobileUA(r.Header.Get("User-Agent"), cfg.mobileUAMatch) || hasCoreSSOParams(r)
 }
 
 // bridgeConnectTarget builds the plugin connect URL to redirect into,
@@ -639,18 +635,26 @@ func bridgeConnectTarget(cfg config, redirect string) string {
 	return cfg.pluginConnectPath + "?mobile_redirect=" + url.QueryEscape(redirect)
 }
 
-// handleMobileSSORoute turns a legacy core mobile_login request from a
-// matching client into a redirect to the plugin connect endpoint, carrying
-// the app's custom-scheme callback (redirect_to) as mobile_redirect. The
-// callback is required: without one the completed login could not be handed
-// back to the client (there is no deep link, and the cookie session would sit
-// in the browser the client does not own), so the request is rejected with a
-// 400 instead of hanging the app forever. Foreign callback schemes are
-// rejected for the same reason. Everything else passes through to Mattermost
-// via the given proxy.
+// handleMobileSSORoute turns a legacy core mobile_login request into a
+// redirect to the plugin connect endpoint, carrying the app's custom-scheme
+// callback (redirect_to) as mobile_redirect. The callback is required: without
+// one the completed login could not be handed back to the client (there is no
+// deep link, and the cookie session would sit in the browser the client does
+// not own), so the request is rejected with a 400 instead of hanging the app
+// forever. Foreign callback schemes are rejected for the same reason.
+// Everything else passes through to Mattermost via the given proxy.
+//
+// Note that User-Agent matching does NOT apply to these routes, unlike the
+// config and login/signup routes: the app does not issue the mobile_login
+// request itself but hands the URL to an OS auth session / Custom Tab /
+// external browser (openAuthSessionAsync in the mobile app), so the request
+// arrives with the *browser's* User-Agent (e.g. "Mozilla/5.0 … Firefox/…").
+// The native callback scheme in redirect_to is the only reliable marker of
+// the app flow — a browser never sends app schemes to core's login routes —
+// and it is exactly what the plugin re-validates on the connect endpoint.
 func handleMobileSSORoute(cfg config, proxy http.Handler) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if requiresPassthrough(cfg, r) {
+		if hasCoreSSOParams(r) {
 			proxy.ServeHTTP(w, r)
 			return
 		}
@@ -698,7 +702,7 @@ func handleMobileSSORoute(cfg config, proxy http.Handler) http.HandlerFunc {
 // client can never read. Everything else passes through to Mattermost.
 func handleWebSSORoute(cfg config, proxy http.Handler) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if requiresPassthrough(cfg, r) {
+		if requiresWebPassthrough(cfg, r) {
 			proxy.ServeHTTP(w, r)
 			return
 		}

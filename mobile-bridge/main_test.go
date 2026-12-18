@@ -84,6 +84,23 @@ func TestHandleMobileSSORoute(t *testing.T) {
 		}
 	})
 
+	t.Run("bridges regardless of User-Agent (browser-issued request)", func(t *testing.T) {
+		// The app hands the mobile_login URL to an OS auth session / Custom
+		// Tab / external browser, so the request arrives with the browser's
+		// UA (e.g. Firefox on Android). The native callback in redirect_to
+		// marks the app flow — the UA must not gate it.
+		req := httptest.NewRequest(http.MethodGet, "/oauth/openid/mobile_login?redirect_to=mmauth%3A%2F%2Fcallback", nil)
+		req.Header.Set("User-Agent", webUA)
+		rec := httptest.NewRecorder()
+		handler(rec, req)
+		if rec.Code != http.StatusFound {
+			t.Fatalf("status = %d, want %d", rec.Code, http.StatusFound)
+		}
+		if loc := rec.Header().Get("Location"); loc != cfg.pluginConnectPath+"?mobile_redirect=mmauth%3A%2F%2Fcallback" {
+			t.Errorf("Location = %q, want the connect URL", loc)
+		}
+	})
+
 	t.Run("missing redirect_to is rejected", func(t *testing.T) {
 		req := httptest.NewRequest(http.MethodGet, "/oauth/openid/mobile_login", nil)
 		req.Header.Set("User-Agent", mobileUA)
@@ -97,13 +114,13 @@ func TestHandleMobileSSORoute(t *testing.T) {
 		}
 	})
 
-	t.Run("non-matching client passes through", func(t *testing.T) {
-		req := httptest.NewRequest(http.MethodGet, "/oauth/openid/mobile_login?redirect_to=mmauth%3A%2F%2Fcallback", nil)
+	t.Run("non-matching UA without a native callback is still rejected", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/oauth/openid/mobile_login", nil)
 		req.Header.Set("User-Agent", webUA)
 		rec := httptest.NewRecorder()
 		handler(rec, req)
-		if rec.Code != http.StatusNotImplemented {
-			t.Fatalf("status = %d, want %d (upstream passthrough)", rec.Code, http.StatusNotImplemented)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("status = %d, want %d", rec.Code, http.StatusBadRequest)
 		}
 	})
 
@@ -790,12 +807,38 @@ func TestBridgedRoutes(t *testing.T) {
 		}
 	})
 
-	t.Run("non-matching clients pass through to upstream", func(t *testing.T) {
-		for _, path := range append(append([]string{}, mobileSSORoutes...), webSSORoutes...) {
+	t.Run("non-matching clients pass through to upstream on the web routes", func(t *testing.T) {
+		for _, path := range webSSORoutes {
 			resp := get(path, webUA)
 			defer resp.Body.Close()
 			if resp.StatusCode != http.StatusNotImplemented {
 				t.Errorf("%s: status = %d, want %d (upstream passthrough)", path, resp.StatusCode, http.StatusNotImplemented)
+			}
+		}
+	})
+
+	t.Run("mobile_login bridges regardless of User-Agent", func(t *testing.T) {
+		// the app hands the mobile_login URL to an OS auth session / Custom
+		// Tab / external browser, so the request carries the browser's UA —
+		// the native callback in redirect_to marks the app flow, not the UA.
+		for _, path := range mobileSSORoutes {
+			resp := get(path+"?redirect_to=mmauth%3A%2F%2Fcallback", webUA)
+			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusFound {
+				t.Errorf("%s: status = %d, want %d", path, resp.StatusCode, http.StatusFound)
+			}
+			if loc := resp.Header.Get("Location"); !strings.HasPrefix(loc, cfg.pluginConnectPath) {
+				t.Errorf("%s: Location = %q, want prefix %q", path, loc, cfg.pluginConnectPath)
+			}
+		}
+	})
+
+	t.Run("mobile_login without a native callback is rejected honestly", func(t *testing.T) {
+		for _, path := range mobileSSORoutes {
+			resp := get(path, webUA)
+			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusBadRequest {
+				t.Errorf("%s: status = %d, want %d", path, resp.StatusCode, http.StatusBadRequest)
 			}
 		}
 	})

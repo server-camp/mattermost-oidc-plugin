@@ -115,3 +115,14 @@ func hmacSHA256(key []byte, data string) []byte {
 	mac.Write([]byte(data))
 	return mac.Sum(nil)
 }
+
+// hasAnyParam reports whether the query carries any of the given parameters
+// with a non-empty value.
+func hasAnyParam(q url.Values, names []string) bool {
+	for _, n := range names {
+		if q.Get(n) != "" {
+			return true
+		}
+	}
+	return false
+}
