@@ -2,6 +2,10 @@
 
 This file provides guidance to Coding Agents when working with code in this repository.
 
+## Agent workflow
+
+Never create commits yourself: leave all changes uncommitted in the working tree for the user to review and commit. The same applies to pushing to any remote — only do it when explicitly asked.
+
 ## Project
 
 Mattermost / Mostlymatter plugin (`mattermost-oidc-plugin`) that adds OpenID Connect SSO authentication without requiring an Enterprise license. Implements the full OAuth2 Authorization Code Flow as a plugin with a Go backend and React frontend.
